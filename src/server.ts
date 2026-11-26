@@ -8,6 +8,7 @@ import { SyncService } from './sync/sync-service';
 import { initRealtime } from './realtime/socket';
 import { attachRelayServer, startRelayClient } from './filemanagement/relay';
 import { startPhotoSync } from './sync/photo-sync';
+import { startBellRelay } from './api/v1/services/bellLink';
 import { seedChatChannels } from './scripts/seedChatChannels';
 import { warmUp } from './api/v1/services/aiAssistant/ollamaClient';
 
@@ -60,6 +61,10 @@ function startServer(port: number) {
 
         // Start scheduled tasks
         // scheduleAverageCalculations();
+
+        // School server: pass the school bell on to the online server (needs REMOTE_SYNC_URL + SYNC_API_KEY).
+        // Primary worker only, like the sync; BELL_RELAY=on forces it where sync is off, BELL_RELAY=off disables it.
+        if (SYNC_INSTANCE || process.env.BELL_RELAY === 'on') startBellRelay();
 
         // Initialize sync service — primary worker only (see isSyncInstance)
         if (SYNC_INSTANCE) {
