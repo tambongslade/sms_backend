@@ -21,7 +21,11 @@ const STREAM_PATTERN = /^cam(\d{1,2})(_hd)?$/;
 
 // Who may watch. Checked here rather than with authorize(): authorize() lets every
 // MANAGER through anything, and this list must stay exactly what the school chose.
-export const CAMERA_ROLES = ['SUPER_MANAGER', 'MANAGER', 'PRINCIPAL', 'VICE_PRINCIPAL', 'DEAN_OF_DISCIPLINE', 'DISCIPLINE_COORDINATOR'];
+export const CAMERA_ROLES = [
+    'SUPER_MANAGER', 'MANAGER', 'PRINCIPAL', 'VICE_PRINCIPAL',
+    'DEAN_OF_DISCIPLINE', 'DEAN_OF_STUDIES', 'DISCIPLINE_COORDINATOR',
+    'SENIOR_DISCIPLINE_MASTER', 'DISCIPLINE_MASTER',
+];
 
 // Who may rename cameras (everyone in CAMERA_ROLES may pan/tilt).
 export const CAMERA_RENAME_ROLES = ['SUPER_MANAGER', 'DISCIPLINE_COORDINATOR'];
