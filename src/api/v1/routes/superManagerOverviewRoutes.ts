@@ -8,6 +8,7 @@ import { Router } from 'express';
 import { authenticate, authorize } from '../middleware/auth.middleware';
 import * as overview from '../controllers/superManagerOverviewController';
 import * as statisticsReport from '../controllers/statisticsReportController';
+import { getFeeDefaulterStats } from '../services/feeDefaulterStatsService';
 
 const router = Router();
 
@@ -27,6 +28,25 @@ router.get('/ream-stock',     authorize(OVERVIEW_ROLES), overview.getReamStockOv
 router.get('/salary',         authorize(OVERVIEW_ROLES), overview.getSalaryOverview);
 router.get('/tasks',          authorize(OVERVIEW_ROLES), overview.getTasksOverview);
 router.get('/inventory',      authorize(OVERVIEW_ROLES), overview.getInventoryOverview);
+
+// Fee Defaulters > Statistics: defaulters and collection day by day. Super Manager only.
+// ?academicYearId=&from=YYYY-MM-DD&to=YYYY-MM-DD
+router.get('/fee-defaulters-stats', authorize(['SUPER_MANAGER']), async (req, res) => {
+    try {
+        const q: any = (req as any).finalQuery ?? req.query;
+        const yearRaw = q.academic_year_id ?? q.academicYearId;
+        const academicYearId = yearRaw ? parseInt(String(yearRaw), 10) : undefined;
+        const data = await getFeeDefaulterStats({
+            academicYearId: Number.isFinite(academicYearId as number) ? academicYearId : undefined,
+            from: q.from ? String(q.from) : undefined,
+            to: q.to ? String(q.to) : undefined,
+        });
+        res.json({ success: true, data });
+    } catch (error: any) {
+        console.error('Error building fee defaulter statistics:', error);
+        res.status(500).json({ success: false, error: error.message || 'Could not build the statistics.' });
+    }
+});
 router.get('/audit',          authorize(['SUPER_MANAGER', 'MANAGER']), overview.getAuditOverview);
 router.get('/enrollment',     authorize(OVERVIEW_ROLES), overview.getEnrollmentOverview);
 router.get('/gce-registration', authorize(OVERVIEW_ROLES), overview.getGceRegistrationOverview);
