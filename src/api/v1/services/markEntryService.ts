@@ -9,6 +9,7 @@
 
 import prisma from '../../../config/db';
 import { calculateAndSaveStudentAverages } from './studentAverageService';
+import { componentKeys, recomputeSequenceMarks, schemeForClass, submissionWindow } from './sequenceStructureService';
 
 export const MIN_SCORE = 0;
 export const MAX_SCORE = 20;
@@ -36,18 +37,8 @@ async function resolveContext(examSequenceId: number, subClassId: number, subjec
     return { sequence, subClassSubject };
 }
 
-function windowState(sequence: { status: string; submission_deadline: Date | null }) {
-    if (sequence.status !== 'OPEN') {
-        return { is_open: false, closed_reason: 'Mark submission is closed for this exam sequence.' };
-    }
-    if (sequence.submission_deadline && new Date() > new Date(sequence.submission_deadline)) {
-        return {
-            is_open: false,
-            closed_reason: `Mark submission deadline has passed (${new Date(sequence.submission_deadline).toLocaleDateString()}).`,
-        };
-    }
-    return { is_open: true, closed_reason: null as string | null };
-}
+// Open only while the sequence is OPEN and inside its submission window (opens / closes).
+const windowState = submissionWindow;
 
 async function hasEditGrant(examSequenceId: number, subClassSubjectId: number): Promise<boolean> {
     const n = await prisma.markEditGrant.count({ where: { exam_sequence_id: examSequenceId, sub_class_subject_id: subClassSubjectId, used_at: null } });
@@ -86,6 +77,21 @@ export async function getEntrySheet(examSequenceId: number, subClassId: number, 
     const markByEnrollment = new Map(marks.map(m => [m.enrollment_id, m]));
     const reopened = !isAdmin && await hasEditGrant(examSequenceId, subClassSubject.id);
 
+    // CAs + final exam for this class in this sequence (examination structure), or one exam.
+    const scheme = await schemeForClass(examSequenceId, subClassSubject.sub_class.class.id);
+    const keys = scheme ? componentKeys(scheme) : [];
+    const parts = scheme && enrollments.length
+        ? await prisma.markComponent.findMany({
+            where: {
+                exam_sequence_id: examSequenceId,
+                sub_class_subject_id: subClassSubject.id,
+                enrollment_id: { in: enrollments.map(e => e.id) },
+            },
+            select: { enrollment_id: true, component: true, score: true },
+        })
+        : [];
+    const partOf = new Map(parts.map(p => [`${p.enrollment_id}|${p.component}`, p.score]));
+
     const students = enrollments
         .map(e => {
             const m = markByEnrollment.get(e.id);
@@ -95,12 +101,17 @@ export async function getEntrySheet(examSequenceId: number, subClassId: number, 
                 name: e.student.name,
                 matricule: e.student.matricule,
                 mark_id: m?.id ?? null,
+                // With CAs: the sequence mark worked out from the parts (null until all are in).
                 score: m?.score ?? null,
                 updated_at: m?.updated_at ?? null,
                 // A teacher who already submitted this student's mark can no longer
                 // change it; admins (who bypass per-subject assignment checks above)
-                // can still correct it.
-                locked: !isAdmin && !reopened && m?.score != null,
+                // can still correct it. With CAs, each part locks on its own.
+                locked: !isAdmin && !reopened && (scheme ? false : m?.score != null),
+                parts: keys.map(component => {
+                    const score = partOf.get(`${e.id}|${component}`) ?? null;
+                    return { component, score, locked: !isAdmin && !reopened && score != null };
+                }),
             };
         })
         .sort((a, b) => a.name.localeCompare(b.name));
@@ -114,6 +125,7 @@ export async function getEntrySheet(examSequenceId: number, subClassId: number, 
             term_name: sequence.term?.name ?? null,
             academic_year_id: sequence.academic_year_id,
             status: sequence.status,
+            submission_opens_at: sequence.submission_opens_at,
             submission_deadline: sequence.submission_deadline,
             is_open,
             closed_reason,
@@ -126,6 +138,10 @@ export async function getEntrySheet(examSequenceId: number, subClassId: number, 
         },
         subject: subClassSubject.subject,
         coefficient: subClassSubject.coefficient,
+        // null = one exam (enter the sequence mark). Otherwise enter each part out of 20.
+        scheme: scheme
+            ? { ca_count: scheme.ca_count, ca_weight: scheme.ca_weight, exam_weight: scheme.exam_weight, components: keys }
+            : null,
         min_score: MIN_SCORE,
         max_score: MAX_SCORE,
         total_students: students.length,
@@ -144,13 +160,17 @@ export async function saveEntrySheet(params: {
     sub_class_id: number;
     subject_id: number;
     teacher_id: number;
-    marks: { student_id: number; score: number | null }[];
+    marks: { student_id: number; score?: number | null; parts?: { component: string; score: number | null }[] }[];
     is_admin?: boolean;
 }) {
     const { sequence, subClassSubject } = await resolveContext(params.exam_sequence_id, params.sub_class_id, params.subject_id);
 
     const { is_open, closed_reason } = windowState(sequence);
     if (!is_open) throw new MarkEntryError(403, closed_reason!);
+
+    // This class has CAs + a final exam in this sequence: the parts are entered, not the mark.
+    const scheme = await schemeForClass(params.exam_sequence_id, subClassSubject.sub_class.class.id);
+    if (scheme) return saveParts(params, sequence.academic_year_id, subClassSubject.id, componentKeys(scheme));
 
     if (!Array.isArray(params.marks) || params.marks.length === 0) {
         throw new MarkEntryError(400, 'marks must be a non-empty array');
@@ -258,6 +278,120 @@ export async function saveEntrySheet(params: {
 
     // Keep the stored sequence averages/ranks (parent portal, dashboards) in step
     // with the marks. Non-fatal: the marks are saved either way.
+    try {
+        await calculateAndSaveStudentAverages(params.exam_sequence_id, params.sub_class_id);
+    } catch (e: any) {
+        console.warn(`[markEntry] averages refresh failed for sequence ${params.exam_sequence_id}, subclass ${params.sub_class_id}: ${e?.message}`);
+    }
+
+    const sheet = await getEntrySheet(params.exam_sequence_id, params.sub_class_id, params.subject_id, params.is_admin);
+    return { saved_count: saved, cleared_count: cleared, sheet };
+}
+
+/**
+ * Save the CA / exam marks of a class whose sequence has CAs (examination structure), then
+ * work out the sequence marks. Each part is out of 20; null clears a part. A part a teacher
+ * has submitted is locked like a mark (admins and one-time grants can still change it).
+ */
+async function saveParts(
+    params: {
+        exam_sequence_id: number;
+        sub_class_id: number;
+        subject_id: number;
+        teacher_id: number;
+        marks: { student_id: number; score?: number | null; parts?: { component: string; score: number | null }[] }[];
+        is_admin?: boolean;
+    },
+    academicYearId: number,
+    subClassSubjectId: number,
+    keys: string[],
+) {
+    if (!Array.isArray(params.marks) || params.marks.length === 0) {
+        throw new MarkEntryError(400, 'marks must be a non-empty array');
+    }
+    const invalid: { student_id: any; component?: any; score: any; reason: string }[] = [];
+    const seen = new Set<number>();
+    const rows: { student_id: number; component: string; score: number | null }[] = [];
+    for (const row of params.marks) {
+        const sid = Number(row?.student_id);
+        if (!Number.isInteger(sid)) { invalid.push({ student_id: row?.student_id, score: null, reason: 'Invalid studentId' }); continue; }
+        if (seen.has(sid)) { invalid.push({ student_id: sid, score: null, reason: 'Duplicate studentId' }); continue; }
+        seen.add(sid);
+        if (!Array.isArray(row.parts)) {
+            invalid.push({ student_id: sid, score: row.score, reason: `This class has ${keys.length - 1} CA(s) and a final exam this sequence: enter each part.` });
+            continue;
+        }
+        for (const p of row.parts) {
+            const component = String(p?.component ?? '').toUpperCase();
+            if (!keys.includes(component)) { invalid.push({ student_id: sid, component: p?.component, score: p?.score, reason: `Unknown part (expected ${keys.join(', ')})` }); continue; }
+            if (p.score === null || p.score === undefined) { rows.push({ student_id: sid, component, score: null }); continue; }
+            const score = Number(p.score);
+            if (typeof p.score === 'boolean' || !Number.isFinite(score) || score < MIN_SCORE || score > MAX_SCORE) {
+                invalid.push({ student_id: sid, component, score: p.score, reason: `Mark must be between ${MIN_SCORE} and ${MAX_SCORE}` });
+                continue;
+            }
+            rows.push({ student_id: sid, component, score });
+        }
+    }
+    if (invalid.length) {
+        throw new MarkEntryError(400, `${invalid.length} mark(s) are invalid. ${invalid[0].reason}.`, invalid);
+    }
+
+    const enrollments = await prisma.enrollment.findMany({
+        where: { student_id: { in: [...seen] }, sub_class_id: params.sub_class_id, academic_year_id: academicYearId },
+        select: { id: true, student_id: true },
+    });
+    const enrollmentByStudent = new Map(enrollments.map(e => [e.student_id, e.id]));
+    const notInClass = [...seen].filter(sid => !enrollmentByStudent.has(sid));
+    if (notInClass.length) {
+        throw new MarkEntryError(400, `${notInClass.length} student(s) are not enrolled in this class for the exam's academic year`,
+            notInClass.map(sid => ({ student_id: sid, reason: 'Not enrolled in this class' })));
+    }
+
+    const existing = await prisma.markComponent.findMany({
+        where: { exam_sequence_id: params.exam_sequence_id, sub_class_subject_id: subClassSubjectId, enrollment_id: { in: [...enrollmentByStudent.values()] } },
+        select: { enrollment_id: true, component: true, score: true },
+    });
+    const existingScore = new Map(existing.map(e => [`${e.enrollment_id}|${e.component}`, e.score]));
+
+    const grant = params.is_admin ? null : await prisma.markEditGrant.findFirst({
+        where: { exam_sequence_id: params.exam_sequence_id, sub_class_subject_id: subClassSubjectId, used_at: null },
+        orderBy: { id: 'asc' },
+    });
+    if (!params.is_admin && !grant) {
+        const locked = rows.filter(r => {
+            const before = existingScore.get(`${enrollmentByStudent.get(r.student_id)}|${r.component}`);
+            return before != null && before !== r.score;
+        });
+        if (locked.length) {
+            throw new MarkEntryError(403, `${locked.length} mark(s) have already been submitted and can no longer be changed.`,
+                locked.map(r => ({ ...r, reason: 'This mark has already been submitted and can no longer be changed. Ask an administrator to correct it.' })));
+        }
+    }
+
+    const ops: any[] = [];
+    let saved = 0;
+    let cleared = 0;
+    for (const r of rows) {
+        const enrollment_id = enrollmentByStudent.get(r.student_id)!;
+        const k = `${enrollment_id}|${r.component}`;
+        if (r.score === null && !existingScore.has(k)) continue; // nothing to clear
+        if (existingScore.get(k) === r.score) continue; // unchanged
+        const key = { exam_sequence_id: params.exam_sequence_id, enrollment_id, sub_class_subject_id: subClassSubjectId, component: r.component };
+        // Cleared parts keep their row with no score (the server sync does not carry deletions).
+        ops.push(prisma.markComponent.upsert({
+            where: { exam_sequence_id_enrollment_id_sub_class_subject_id_component: key },
+            update: { score: r.score, teacher_id: params.teacher_id },
+            create: { ...key, score: r.score, teacher_id: params.teacher_id },
+        }));
+        if (r.score === null) cleared++;
+        else saved++;
+    }
+    if (grant && ops.length) ops.push(prisma.markEditGrant.update({ where: { id: grant.id }, data: { used_at: new Date() } }));
+    if (ops.length) await prisma.$transaction(ops);
+
+    // The sequence marks of this class + subject from the parts.
+    await recomputeSequenceMarks(params.exam_sequence_id, subClassSubjectId);
     try {
         await calculateAndSaveStudentAverages(params.exam_sequence_id, params.sub_class_id);
     } catch (e: any) {

@@ -16,6 +16,7 @@ import moment from 'moment';
 import * as photoUtils from '../../../utils/photoUtils';
 import * as reportCardService from './reportCardService';
 import { ResultsError } from './resultsService';
+import { schemeForClass, submissionWindow } from './sequenceStructureService';
 
 export async function createExamPaper(data: {
     name: string;
@@ -62,11 +63,15 @@ export async function createExam(data: {
         }
     }
 
+    // Only one sequence of the year can be open at a time: a new one starts closed if another is open.
+    const anotherOpen = await prisma.examSequence.count({ where: { academic_year_id: data.academic_year_id, status: 'OPEN' } });
+
     return prisma.examSequence.create({
         data: {
             sequence_number: data.sequence_number,
             term_id: data.term_id,
             academic_year_id: data.academic_year_id,
+            status: anotherOpen > 0 ? 'CLOSED' : 'OPEN',
             // start_date: data.start_date ? new Date(data.start_date) : undefined,
             // end_date: data.end_date ? new Date(data.end_date) : undefined,
         },
@@ -738,20 +743,16 @@ export async function createMark(data: {
     // 1. Find the ExamSequence to get the correct academic year and check submission status
     const examSequence = await prisma.examSequence.findUnique({
         where: { id: data.exam_id },
-        select: { academic_year_id: true, status: true, submission_deadline: true }
+        select: { academic_year_id: true, status: true, submission_opens_at: true, submission_deadline: true }
     });
 
     if (!examSequence || !examSequence.academic_year_id) {
         throw new Error(`Exam sequence with ID ${data.exam_id} not found or has no associated academic year.`);
     }
 
-    // Check if mark submission is allowed (status and deadline)
-    if (examSequence.status !== 'OPEN') {
-        throw new Error('Mark submission is closed for this exam sequence.');
-    }
-    if (examSequence.submission_deadline && new Date() > new Date(examSequence.submission_deadline)) {
-        throw new Error(`Mark submission deadline has passed (${new Date(examSequence.submission_deadline).toLocaleDateString()}).`);
-    }
+    // Check if mark submission is allowed (status and submission window)
+    const window = submissionWindow(examSequence);
+    if (!window.is_open) throw new Error(window.closed_reason!);
 
     const academicYearId = examSequence.academic_year_id;
 
@@ -761,11 +762,15 @@ export async function createMark(data: {
             student_id: data.student_id,
             academic_year_id: academicYearId
         },
-        select: { id: true, sub_class_id: true } // Select only needed fields
+        select: { id: true, sub_class_id: true, sub_class: { select: { class_id: true } } }
     });
 
     if (!enrollment) {
         throw new Error(`Student enrollment not found for student ID ${data.student_id} in academic year ${academicYearId}`);
+    }
+    // A class with CAs this sequence gets its mark from the CA / exam marks (mark sheet only).
+    if (await schemeForClass(data.exam_id, enrollment.sub_class?.class_id)) {
+        throw new Error('This class has CAs and a final exam this sequence: enter its marks on the mark sheet.');
     }
 
     // 3. Find the sub_class_subject for this subject within the student's sub_class
@@ -836,15 +841,18 @@ export async function updateMark(
     // Check if mark submission is still allowed
     const existingMark = await prisma.mark.findUnique({
         where: { id },
-        select: { exam_sequence: { select: { status: true, submission_deadline: true } } }
+        select: {
+            exam_sequence_id: true,
+            exam_sequence: { select: { status: true, submission_opens_at: true, submission_deadline: true } },
+            sub_class_subject: { select: { sub_class: { select: { class_id: true } } } },
+        }
     });
 
     if (existingMark?.exam_sequence) {
-        if (existingMark.exam_sequence.status !== 'OPEN') {
-            throw new Error('Mark submission is closed for this exam sequence.');
-        }
-        if (existingMark.exam_sequence.submission_deadline && new Date() > new Date(existingMark.exam_sequence.submission_deadline)) {
-            throw new Error(`Mark submission deadline has passed (${new Date(existingMark.exam_sequence.submission_deadline).toLocaleDateString()}).`);
+        const window = submissionWindow(existingMark.exam_sequence);
+        if (!window.is_open) throw new Error(window.closed_reason!);
+        if (await schemeForClass(existingMark.exam_sequence_id, existingMark.sub_class_subject?.sub_class?.class_id)) {
+            throw new Error('This class has CAs and a final exam this sequence: enter its marks on the mark sheet.');
         }
     }
 

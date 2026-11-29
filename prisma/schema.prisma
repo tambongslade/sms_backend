@@ -74,6 +74,7 @@ model User {
   discipline_issues_assigned          DisciplineIssue[]           @relation("AssignedDisciplineIssue")
   discipline_issues_reviewed          DisciplineIssue[]           @relation("ReviewedDisciplineIssue")
   marks                               Mark[]                      @relation("RecordedByUser")
+  mark_components                     MarkComponent[]             @relation("MarkComponentTeacher")
   mobile_notifications                MobileNotification[]
   parent_students                     ParentStudent[]
   student_absences                    StudentAbsence[]
@@ -401,6 +402,7 @@ model Enrollment {
   class                        Class                       @relation(fields: [class_id], references: [id])
   sub_class                    SubClass?                   @relation(fields: [sub_class_id], references: [id])
   marks                        Mark[]
+  mark_components              MarkComponent[]
   payment_transactions         PaymentTransaction[]
   school_fees                  SchoolFees[]
   control_payment_transactions ControlPaymentTransaction[]
@@ -498,6 +500,7 @@ model SubClassSubject {
   checksum     String?
   userId       Int?
   marks        Mark[]
+  mark_components MarkComponent[]
   sub_class    SubClass @relation(fields: [sub_class_id], references: [id])
   subject      Subject  @relation(fields: [subject_id], references: [id])
   User         User?    @relation(fields: [userId], references: [id])
@@ -592,6 +595,8 @@ model ExamSequence {
   sequence_number           Int
   academic_year_id          Int
   term_id                   Int
+  /// Teachers may submit marks from submission_opens_at until submission_deadline (both optional).
+  submission_opens_at       DateTime?
   submission_deadline       DateTime?
   created_at                DateTime                 @default(now())
   updated_at                DateTime                 @updatedAt
@@ -603,8 +608,57 @@ model ExamSequence {
   generated_reports         GeneratedReport[]
   marks                     Mark[]
   student_sequence_averages StudentSequenceAverage[]
+  assessment_schemes        SequenceAssessmentScheme[]
+  mark_components           MarkComponent[]
 
   @@unique([sequence_number, term_id, academic_year_id])
+}
+
+
+/// How a sequence's mark is made for a group of classes: ca_count continuous assessments (CAs)
+/// that together carry ca_weight % and a final exam that carries exam_weight % (they add up to
+/// 100). A class of the year that is in no scheme sits one exam: the mark entered is the
+/// sequence mark. Rows are never deleted (the server sync does not carry deletions): removed.
+model SequenceAssessmentScheme {
+  id               Int          @id @default(autoincrement())
+  exam_sequence_id Int
+  name             String?
+  ca_count         Int          @default(0)
+  ca_weight        Float        @default(0)
+  exam_weight      Float        @default(100)
+  /// The classes (Class ids) that follow this scheme.
+  class_ids        Int[]
+  removed          Boolean      @default(false)
+  created_at       DateTime     @default(now())
+  updated_at       DateTime     @updatedAt
+  server_id        String?
+  checksum         String?
+  exam_sequence    ExamSequence @relation(fields: [exam_sequence_id], references: [id], onDelete: Cascade)
+
+  @@index([exam_sequence_id])
+}
+
+/// One part of a sequence mark under a CA scheme: CA1..CAn or EXAM, each out of 20.
+/// The sequence mark (Mark.score) is worked out from them once they are all in.
+model MarkComponent {
+  id                   Int             @id @default(autoincrement())
+  exam_sequence_id     Int
+  enrollment_id        Int
+  sub_class_subject_id Int
+  component            String
+  score                Float?
+  teacher_id           Int
+  created_at           DateTime        @default(now())
+  updated_at           DateTime        @updatedAt
+  server_id            String?
+  checksum             String?
+  exam_sequence        ExamSequence    @relation(fields: [exam_sequence_id], references: [id], onDelete: Cascade)
+  enrollment           Enrollment      @relation(fields: [enrollment_id], references: [id])
+  sub_class_subject    SubClassSubject @relation(fields: [sub_class_subject_id], references: [id])
+  teacher              User            @relation("MarkComponentTeacher", fields: [teacher_id], references: [id])
+
+  @@unique([exam_sequence_id, enrollment_id, sub_class_subject_id, component])
+  @@index([sub_class_subject_id, exam_sequence_id])
 }
 
 model Term {

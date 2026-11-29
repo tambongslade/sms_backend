@@ -104,6 +104,11 @@ router.patch(
     examController.updateExamSequenceStatusController
 );
 
+// Examination structure: submission window and CA schemes of a sequence
+router.get('/:id/structure', authenticate, examController.getSequenceStructure);
+router.put('/:id/assessment-schemes', authenticate, authorize([Role.SUPER_MANAGER, Role.MANAGER, Role.PRINCIPAL, Role.VICE_PRINCIPAL]), examController.saveAssessmentSchemes);
+router.patch('/:id/window', authenticate, authorize([Role.SUPER_MANAGER, Role.MANAGER, Role.PRINCIPAL, Role.VICE_PRINCIPAL]), examController.setSubmissionWindowController);
+
 // PATCH /exams/:id/deadline - Set or clear submission deadline
 router.patch(
     '/:id/deadline',

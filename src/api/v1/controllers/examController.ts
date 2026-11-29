@@ -12,6 +12,7 @@ import fs from 'fs';
 import { RoleTier, userHasMinTier } from '../../../utils/roleHierarchy';
 import { hasTeacherAccess } from '../services/teacherService';
 import * as markEntryService from '../services/markEntryService';
+import * as structure from '../services/sequenceStructureService';
 import { ResultsError } from '../services/resultsService';
 
 /**
@@ -846,10 +847,15 @@ export const updateExamSequenceStatusController = async (req: Request, res: Resp
 
         // Call the service function (middleware handles snake_case conversion for status if needed, but enums are usually direct)
         const updatedSequence = await examService.updateExamSequenceStatus(examSequenceId, status as ExamSequenceStatus);
+        // Only one sequence of the year can be open at a time: opening this one closes the others.
+        const closedOthers = status === ExamSequenceStatus.OPEN ? await structure.closeOtherOpenSequences(examSequenceId) : [];
 
         res.json({
             success: true,
-            message: `Exam sequence ${examSequenceId} status updated to ${status}. Report generation triggered if status was FINALIZED.`,
+            message: closedOthers.length
+                ? `Sequence opened. Closed at the same time (only one sequence can be open): ${closedOthers.map((s) => 'Sequence ' + s.sequence_number).join(', ')}.`
+                : `Exam sequence ${examSequenceId} status updated to ${status}. Report generation triggered if status was FINALIZED.`,
+            closed_sequences: closedOthers,
             data: updatedSequence, // Return the updated sequence (which might show REPORTS_GENERATING)
         });
 
@@ -1335,5 +1341,66 @@ export const saveMarkEntrySheet = async (req: Request, res: Response): Promise<a
         }
         console.error('Error saving marks in bulk:', error);
         res.status(500).json({ success: false, error: error.message });
+    }
+};
+
+// ---------------------------------------------------------------- examination structure
+
+const structureError = (res: Response, error: any) => {
+    if (error instanceof structure.StructureError) return res.status(error.status).json({ success: false, error: error.message });
+    console.error('Examination structure error:', error);
+    return res.status(500).json({ success: false, error: error?.message || 'Internal server error' });
+};
+
+/**
+ * The sequence's submission window and its CA schemes.
+ * @route GET /exams/:id/structure
+ */
+export const getSequenceStructure = async (req: Request, res: Response): Promise<any> => {
+    try {
+        const id = parseInt(req.params.id);
+        const sequence = await prisma.examSequence.findUnique({
+            where: { id },
+            select: { id: true, sequence_number: true, status: true, academic_year_id: true, submission_opens_at: true, submission_deadline: true, term: { select: { id: true, name: true } } },
+        });
+        if (!sequence) return res.status(404).json({ success: false, error: 'Exam sequence not found.' });
+        const schemes = await structure.listSchemes(id);
+        res.json({ success: true, data: { sequence, window: structure.submissionWindow(sequence), schemes } });
+    } catch (error: any) {
+        return structureError(res, error);
+    }
+};
+
+/**
+ * Replace the sequence's CA schemes.
+ * @route PUT /exams/:id/assessment-schemes   body: { schemes: [{ name, caCount, caWeight, examWeight, classIds }] }
+ */
+export const saveAssessmentSchemes = async (req: Request, res: Response): Promise<any> => {
+    try {
+        const id = parseInt(req.params.id);
+        const schemes = await structure.saveSchemes(id, req.body?.schemes ?? []);
+        res.json({ success: true, data: schemes });
+    } catch (error: any) {
+        return structureError(res, error);
+    }
+};
+
+/**
+ * When teachers may submit marks: opensAt / closesAt (ISO date-times, null = no limit).
+ * @route PATCH /exams/:id/window
+ */
+export const setSubmissionWindowController = async (req: Request, res: Response): Promise<any> => {
+    try {
+        const id = parseInt(req.params.id);
+        const parse = (v: any): Date | null => {
+            if (v === null || v === undefined || v === '') return null;
+            const d = new Date(v);
+            if (isNaN(d.getTime())) throw new structure.StructureError(400, 'Invalid date.');
+            return d;
+        };
+        const updated = await structure.setSubmissionWindow(id, parse(req.body?.opens_at), parse(req.body?.closes_at));
+        res.json({ success: true, data: updated, window: structure.submissionWindow(updated) });
+    } catch (error: any) {
+        return structureError(res, error);
     }
 };

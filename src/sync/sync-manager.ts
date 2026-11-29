@@ -144,6 +144,12 @@ export const SYNC_TABLES: string[] = [
     'AdminAttendance',
     'DutyRosterEntry',
 
+    // ---- Examination structure (CA schemes and CA / exam marks) ----
+    // -> ExamSequence
+    'SequenceAssessmentScheme',
+    // -> ExamSequence, Enrollment, SubClassSubject, User
+    'MarkComponent',
+
     // ---- Payroll / HR ----
     // -> AcademicYear, User
     'PayPeriod',
