@@ -13,6 +13,7 @@ import prisma, {
 } from '../../../config/db';
 import { getAcademicYearId } from '../../../utils/academicYear';
 import { getFullSchoolTimetable } from './timetableService';
+import { NOT_SUPER_MANAGER, withoutSuperManagers } from '../../../utils/hiddenUsers';
 
 const DAY_INDEX_TO_ENUM: DayOfWeek[] = [
     'SUNDAY' as DayOfWeek,
@@ -33,6 +34,52 @@ function normalizeDate(input: Date | string): Date {
 
 function dayOfWeekFromDate(d: Date): DayOfWeek {
     return DAY_INDEX_TO_ENUM[d.getUTCDay()];
+}
+
+// The school's calendar day (Cameroon, UTC+1, no daylight saving), as the UTC-midnight
+// Date every attendance row is stored under. "Today" ends at midnight school time, not
+// at midnight UTC (01:00 in Cameroon).
+const SCHOOL_UTC_OFFSET_MS = 60 * 60 * 1000;
+export function schoolToday(): Date {
+    const d = new Date(Date.now() + SCHOOL_UTC_OFFSET_MS);
+    d.setUTCHours(0, 0, 0, 0);
+    return d;
+}
+
+// ---- Dean of Discipline sectors ----------------------------------------------
+// Each Dean of Discipline sees and fills the Teachers Attendance Overview for their
+// own sector only: the sub-classes assigned to them with "Assign classes to deans"
+// (RoleAssignment role_type DEAN_OF_DISCIPLINE). These accounts (matched by email,
+// the same on the school and online servers) see every sector. Override with
+// TEACHER_OVERVIEW_EMAILS=a@x,b@y.
+export const ALL_SECTOR_EMAILS = (process.env.TEACHER_OVERVIEW_EMAILS || 'pewingh@gmail.com')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+
+// Roles that are never limited to a sector, even when they also hold the dean role.
+const SECTOR_EXEMPT_ROLES = ['SUPER_MANAGER', 'MANAGER', 'PRINCIPAL', 'VICE_PRINCIPAL', 'SENIOR_DISCIPLINE_MASTER'];
+
+/** A Dean of Discipline who works on their own sector only. */
+export function isSectorDean(roles: string[]): boolean {
+    return roles.includes('DEAN_OF_DISCIPLINE') && !roles.some((r) => SECTOR_EXEMPT_ROLES.includes(r));
+}
+
+export async function hasAllSectorAccess(userId: number): Promise<boolean> {
+    const row = await prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
+    return !!row?.email && ALL_SECTOR_EMAILS.includes(row.email.trim().toLowerCase());
+}
+
+/**
+ * Sub-classes the viewer may SEE on the overview and its statistics:
+ * null = every class (exempt roles and the all-sector accounts), otherwise the dean's sector.
+ */
+export async function getOverviewViewScope(userId: number, roles: string[], academicYearId?: number): Promise<number[] | null> {
+    if (!isSectorDean(roles)) return null;
+    if (await hasAllSectorAccess(userId)) return null;
+    const yearId = academicYearId ?? (await getAcademicYearId());
+    if (!yearId) throw new Error('No current academic year is set');
+    return getDeanSubClassIds(userId, yearId);
 }
 
 const attendanceInclude = {
@@ -291,22 +338,18 @@ export async function deleteAttendance(
 }
 
 /**
- * Resolve the list of sub-classes the caller is DM of for the given academic year.
- * Returns `null` when the caller has a bypass role (i.e. no restriction applies).
+ * Resolve the list of sub-classes the caller may RECORD teacher attendance for in the
+ * given academic year. Returns `null` when the caller has a bypass role (no restriction).
+ * A Discipline Master: their DM classes. A Dean of Discipline: their sector (plus any DM
+ * classes they also hold) -- also for the all-sector accounts, who may view every sector
+ * but fill only their own.
  */
 export async function getDmSubClassRestriction(
     userId: number,
     roles: string[],
     academicYearId?: number
 ): Promise<number[] | null> {
-    const BYPASS = new Set([
-        'SUPER_MANAGER',
-        'MANAGER',
-        'PRINCIPAL',
-        'VICE_PRINCIPAL',
-        'SENIOR_DISCIPLINE_MASTER',
-        'DEAN_OF_DISCIPLINE',
-    ]);
+    const BYPASS = new Set(['SUPER_MANAGER', 'MANAGER', 'PRINCIPAL', 'VICE_PRINCIPAL', 'SENIOR_DISCIPLINE_MASTER']);
     if (roles.some((r) => BYPASS.has(r))) return null;
 
     const yearId = academicYearId ?? (await getAcademicYearId());
@@ -315,13 +358,13 @@ export async function getDmSubClassRestriction(
     const assignments = await prisma.roleAssignment.findMany({
         where: {
             user_id: userId,
-            role_type: 'DISCIPLINE_MASTER',
+            role_type: isSectorDean(roles) ? { in: ['DISCIPLINE_MASTER', 'DEAN_OF_DISCIPLINE'] } : 'DISCIPLINE_MASTER',
             academic_year_id: yearId,
             sub_class_id: { not: null },
         },
         select: { sub_class_id: true },
     });
-    return assignments.map((a) => a.sub_class_id as number);
+    return Array.from(new Set(assignments.map((a) => a.sub_class_id as number)));
 }
 
 /**
@@ -339,6 +382,8 @@ export async function getWeekOverview(opts: {
     week_start: Date | string;
     academic_year_id?: number;
     viewer_id?: number;
+    /** null/undefined = whole school; otherwise only these sub-classes (a dean's sector). */
+    view_scope?: number[] | null;
 }) {
     const yearId = opts.academic_year_id ?? (await getAcademicYearId());
     if (!yearId) throw new Error('No current academic year is set');
@@ -353,22 +398,33 @@ export async function getWeekOverview(opts: {
     });
     const weekEnd = new Date(weekStart.getTime() + 6 * 86400000);
 
-    const [timetable, attendances, mine] = await Promise.all([
+    const scope = opts.view_scope ?? null;
+    const [fullTimetable, attendances, mine] = await Promise.all([
         getFullSchoolTimetable(yearId),
         prisma.teacherPeriodAttendance.findMany({
-            where: { academic_year_id: yearId, date: { gte: weekStart, lte: weekEnd } },
+            where: {
+                academic_year_id: yearId,
+                date: { gte: weekStart, lte: weekEnd },
+                ...(scope && { teacher_period: { sub_class_id: { in: scope } } }),
+            },
             include: { recorded_by: { select: { id: true, name: true } } },
         }),
         // The viewer's own classes, when they are a Dean of Discipline with assignments.
         opts.viewer_id ? getDeanSubClassIds(opts.viewer_id, yearId) : Promise.resolve([] as number[]),
     ]);
+    const timetable = scope ? scopeTimetable(fullTimetable, scope) : fullTimetable;
 
     return {
         ...timetable,
         my_sub_class_ids: mine,
+        // 'sector' = the viewer only sees (and fills) their own sector.
+        scope: scope ? 'sector' : 'all',
         week_start: days[0].date,
         week_end: days[6].date,
-        today: new Date().toISOString().slice(0, 10),
+        today: isoDay(schoolToday()),
+        // Deans may fill / change today's attendance until this time (school time).
+        dean_edit_close_time: DEAN_EDIT_CLOSE_TIME,
+        dean_edit_open: deanEditOpenNow(),
         days,
         attendance: attendances.map((a) => ({
             id: a.id,
@@ -379,6 +435,16 @@ export async function getWeekOverview(opts: {
             recorded_by: a.recorded_by,
         })),
     };
+}
+
+/** The full-school timetable cut down to the given sub-classes. */
+function scopeTimetable<T extends { subclasses: { subClass: { id: number }; slots: any[] }[]; timetableSlots?: any[] }>(
+    timetable: T,
+    subClassIds: number[]
+): T {
+    const keep = new Set(subClassIds);
+    const subclasses = timetable.subclasses.filter((b) => keep.has(b.subClass.id));
+    return { ...timetable, subclasses, timetableSlots: subclasses.flatMap((b) => b.slots) };
 }
 
 // ---- Dean of Discipline class assignments -----------------------------------
@@ -405,7 +471,7 @@ export async function listDeansWithAssignments(academicYearId?: number) {
     if (!yearId) throw new Error('No current academic year is set');
 
     const deans = await prisma.user.findMany({
-        where: { user_roles: { some: { role: 'DEAN_OF_DISCIPLINE' } } },
+        where: withoutSuperManagers({ user_roles: { some: { role: 'DEAN_OF_DISCIPLINE' } } }),
         select: { id: true, name: true, matricule: true },
         orderBy: { name: 'asc' },
     });
@@ -488,7 +554,7 @@ export async function markAllPresentForDay(input: {
     if (!yearId) throw new Error('No current academic year is set');
 
     const dateOnly = normalizeDate(input.date);
-    const todayOnly = normalizeDate(new Date());
+    const todayOnly = schoolToday();
     if (dateOnly.getTime() > todayOnly.getTime()) {
         throw new Error('Cannot mark attendance for a future day.');
     }
@@ -543,21 +609,44 @@ export async function markAllPresentForDay(input: {
     };
 }
 
-// ---- Dean of Discipline: current day only ---------------------------------------
-// A Dean of Discipline may record / change / remove teacher attendance for TODAY only,
-// never for past or future days. Roles that can correct any day (executives, principal,
-// vice principal, discipline coordinator) are exempt even if they also hold the dean role.
-const ANY_DAY_ROLES = ['SUPER_MANAGER', 'MANAGER', 'PRINCIPAL', 'VICE_PRINCIPAL', 'DISCIPLINE_COORDINATOR'];
+// ---- Dean of Discipline: current day only, until 7 PM ------------------------------
+// A Dean of Discipline records teacher attendance daily: TODAY only, and can add or change
+// it until 7:00 PM school time; then the day is closed and counted as it stands. Never past
+// or future days. Executives, principal and vice principal can correct any day even if they
+// also hold the dean role. (The Discipline Coordinator role does not exempt a dean.)
+// Override the closing time with DEAN_EDIT_CLOSE_TIME=HH:MM.
+const ANY_DAY_ROLES = ['SUPER_MANAGER', 'MANAGER', 'PRINCIPAL', 'VICE_PRINCIPAL'];
+
+export const DEAN_EDIT_CLOSE_TIME = /^\d{1,2}:\d{2}$/.test(process.env.DEAN_EDIT_CLOSE_TIME || '')
+    ? (process.env.DEAN_EDIT_CLOSE_TIME as string).padStart(5, '0')
+    : '19:00';
+
+/** True until the closing time (school time) today. */
+export function deanEditOpenNow(): boolean {
+    const [h, m] = DEAN_EDIT_CLOSE_TIME.split(':').map(Number);
+    const schoolNow = new Date(Date.now() + SCHOOL_UTC_OFFSET_MS);
+    return schoolNow.getUTCHours() * 60 + schoolNow.getUTCMinutes() < h * 60 + m;
+}
+
+const closeLabel = () => {
+    const [h, m] = DEAN_EDIT_CLOSE_TIME.split(':').map(Number);
+    return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`;
+};
 
 export function mustBeTodayOnly(roles: string[]): boolean {
     return roles.includes('DEAN_OF_DISCIPLINE') && !roles.some((r) => ANY_DAY_ROLES.includes(r));
 }
 
-/** Throws "Access denied: ..." (mapped to 403) when a today-only role targets any other day. */
+/** Throws "Access denied: ..." (mapped to 403) when a today-only role targets any other day, or after closing time. */
 export function assertTodayOnly(roles: string[], date: Date | string): void {
     if (!mustBeTodayOnly(roles)) return;
-    if (normalizeDate(date).getTime() !== normalizeDate(new Date()).getTime()) {
-        throw new Error('Access denied: a Dean of Discipline can only record or change attendance for the current day.');
+    if (normalizeDate(date).getTime() !== schoolToday().getTime()) {
+        throw new Error(
+            `Access denied: a Dean of Discipline can only fill teacher attendance for today, until ${closeLabel()}.`
+        );
+    }
+    if (!deanEditOpenNow()) {
+        throw new Error(`Access denied: today's teacher attendance closed at ${closeLabel()}. It can no longer be changed.`);
     }
 }
 
@@ -588,7 +677,14 @@ export interface PeriodCounts {
 const emptyCounts = (): PeriodCounts => ({ scheduled: 0, present: 0, late: 0, absent: 0, not_recorded: 0, upcoming: 0 });
 const isoDay = (d: Date) => d.toISOString().slice(0, 10);
 
-export async function getPeriodStats(opts: { anchor: Date | string; academic_year_id?: number }) {
+export async function getPeriodStats(opts: {
+    anchor: Date | string;
+    academic_year_id?: number;
+    view_scope?: number[] | null;
+    /** Optional custom range (inclusive), returned as `custom`. One year at most. */
+    from?: Date | string | null;
+    to?: Date | string | null;
+}) {
     const yearId = opts.academic_year_id ?? (await getAcademicYearId());
     if (!yearId) throw new Error('No current academic year is set');
 
@@ -598,10 +694,22 @@ export async function getPeriodStats(opts: { anchor: Date | string; academic_yea
     const weekEnd = new Date(weekStart.getTime() + 6 * 86400000);
     const monthStart = new Date(Date.UTC(anchor.getUTCFullYear(), anchor.getUTCMonth(), 1));
     const monthEnd = new Date(Date.UTC(anchor.getUTCFullYear(), anchor.getUTCMonth() + 1, 0));
-    const from = weekStart < monthStart ? weekStart : monthStart;
-    const to = weekEnd > monthEnd ? weekEnd : monthEnd;
+    let customRange: { start: Date; end: Date } | null = null;
+    if (opts.from && opts.to) {
+        let start = normalizeDate(opts.from);
+        let end = normalizeDate(opts.to);
+        if (start > end) [start, end] = [end, start];
+        if ((end.getTime() - start.getTime()) / 86400000 > 366) throw new Error('Choose a range of one year at most.');
+        customRange = { start, end };
+    }
+    let from = weekStart < monthStart ? weekStart : monthStart;
+    let to = weekEnd > monthEnd ? weekEnd : monthEnd;
+    if (customRange) {
+        if (customRange.start < from) from = customRange.start;
+        if (customRange.end > to) to = customRange.end;
+    }
 
-    const [timetable, attendances, terms] = await Promise.all([
+    const [fullTimetable, attendances, terms] = await Promise.all([
         getFullSchoolTimetable(yearId),
         prisma.teacherPeriodAttendance.findMany({
             where: { academic_year_id: yearId, date: { gte: from, lte: to } },
@@ -625,11 +733,18 @@ export async function getPeriodStats(opts: { anchor: Date | string; academic_yea
         return !holidays.some((h) => date >= h.range.from && date <= h.range.to && (h.classIds.length === 0 || h.classIds.includes(classId)));
     };
 
+    // A dean with a sector only counts their own classes.
+    const timetable = opts.view_scope ? scopeTimetable(fullTimetable, opts.view_scope) : fullTimetable;
+
     const statusByKey = new Map<string, string>();
     for (const a of attendances) statusByKey.set(`${a.teacher_period_id}|${isoDay(a.date)}`, a.status);
 
     // Teaching slots with a teacher, grouped by weekday.
-    type Slot = { id: number; teacherId: number; teacherName: string; subClassId: number; classId: number };
+    type Slot = {
+        id: number; teacherId: number; teacherName: string; subClassId: number; classId: number;
+        /** "08:00-09:00": the time of the period, to spot one teacher taking several classes at once. */
+        time: string;
+    };
     const slotsByDay = new Map<string, Slot[]>();
     const subClassInfo = new Map<number, { id: number; name: string; class_name: string }>();
     for (const block of timetable.subclasses) {
@@ -638,17 +753,29 @@ export async function getPeriodStats(opts: { anchor: Date | string; academic_yea
             if (s.periodType && s.periodType !== 'TEACHING') continue;
             if (!s.teacherId) continue;
             const list = slotsByDay.get(s.day) ?? [];
-            list.push({ id: s.id, teacherId: s.teacherId, teacherName: s.teacherName || '', subClassId: block.subClass.id, classId: block.subClass.classId });
+            list.push({
+                id: s.id, teacherId: s.teacherId, teacherName: s.teacherName || '',
+                subClassId: block.subClass.id, classId: block.subClass.classId,
+                time: `${s.periodStartTime ?? ''}-${s.periodEndTime ?? ''}`,
+            });
             slotsByDay.set(s.day, list);
         }
     }
 
-    const today = new Date(Date.now() + 60 * 60 * 1000).toISOString().slice(0, 10); // Cameroon (UTC+1) date
+    const today = isoDay(schoolToday()); // Cameroon (UTC+1) date
+
+    // When one teacher takes several classes at the same time (Sports, Guidance and
+    // Counselling...), that is ONE hour for the teacher, whatever is marked in each class:
+    // the best mark wins (present > late > absent > not recorded > still to come).
+    const RANK: Record<string, number> = { present: 5, late: 4, absent: 3, not_recorded: 2, upcoming: 1 };
 
     const build = (start: Date, end: Date) => {
         const totals = emptyCounts();
         const bySub = new Map<number, PeriodCounts>();
         const byTeacher = new Map<number, PeriodCounts & { name: string }>();
+        // teacher|date|time -> the teacher's mark for that hour
+        const hours = new Map<string, { teacherId: number; name: string; field: keyof PeriodCounts }>();
+        let combined = 0;
         for (let d = start.getTime(); d <= end.getTime(); d += 86400000) {
             const date = new Date(d);
             const iso = isoDay(date);
@@ -657,17 +784,32 @@ export async function getPeriodStats(opts: { anchor: Date | string; academic_yea
                 const status = statusByKey.get(`${slot.id}|${iso}`);
                 const field: keyof PeriodCounts = status === 'PRESENT' ? 'present' : status === 'LATE' ? 'late' : status === 'ABSENT' ? 'absent'
                     : iso <= today ? 'not_recorded' : 'upcoming';
+                // Each class still counts its own period.
                 const sub = bySub.get(slot.subClassId) ?? emptyCounts();
-                const tch = byTeacher.get(slot.teacherId) ?? { ...emptyCounts(), name: slot.teacherName };
-                for (const c of [totals, sub, tch]) { c.scheduled += 1; c[field] += 1; }
+                sub.scheduled += 1;
+                sub[field] += 1;
                 bySub.set(slot.subClassId, sub);
-                byTeacher.set(slot.teacherId, tch);
+                // The teacher (and the totals) count the hour once.
+                const key = `${slot.teacherId}|${iso}|${slot.time}`;
+                const prev = hours.get(key);
+                if (!prev) hours.set(key, { teacherId: slot.teacherId, name: slot.teacherName, field });
+                else {
+                    combined += 1;
+                    if (RANK[field] > RANK[prev.field]) prev.field = field;
+                }
             }
+        }
+        for (const h of hours.values()) {
+            const tch = byTeacher.get(h.teacherId) ?? { ...emptyCounts(), name: h.name };
+            for (const c of [totals, tch]) { c.scheduled += 1; c[h.field] += 1; }
+            byTeacher.set(h.teacherId, tch);
         }
         return {
             from: isoDay(start),
             to: isoDay(end),
             totals,
+            /** Class periods folded into another class's hour (combined classes). */
+            combined_periods: combined,
             by_sub_class: Array.from(bySub.entries()).map(([id, c]) => ({ ...subClassInfo.get(id)!, ...c })),
             by_teacher: Array.from(byTeacher.entries())
                 .map(([id, c]) => ({ id, ...c }))
@@ -682,5 +824,6 @@ export async function getPeriodStats(opts: { anchor: Date | string; academic_yea
         day: build(anchor, anchor),
         week: build(weekStart, weekEnd),
         month: build(monthStart, monthEnd),
+        custom: customRange ? build(customRange.start, customRange.end) : null,
     };
 }

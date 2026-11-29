@@ -1,6 +1,7 @@
 import prisma from '../../../config/db';
 import { getCurrentAcademicYear } from '../../../utils/academicYear';
 import { countActiveStudents } from '../../../utils/schoolCounts';
+import { NOT_SUPER_MANAGER, withoutSuperManagers } from '../../../utils/hiddenUsers';
 
 // Types for Manager Operations
 export interface ManagerDashboard {
@@ -330,7 +331,7 @@ export async function getStaffManagement(filters: {
 
         const [allStaff, totalCount] = await Promise.all([
             prisma.user.findMany({
-                where: whereCondition,
+                where: withoutSuperManagers(whereCondition),
                 include: {
                     user_roles: true
                 },
@@ -339,7 +340,7 @@ export async function getStaffManagement(filters: {
                 orderBy: { name: 'asc' }
             }),
             prisma.user.count({
-                where: whereCondition
+                where: withoutSuperManagers(whereCondition)
             })
         ]);
 
@@ -698,6 +699,7 @@ export async function getStaffAttendanceAnalytics(filters: {
 
         const totalStaff = await prisma.user.count({
             where: {
+                AND: [NOT_SUPER_MANAGER],
                 user_roles: {
                     some: {
                         role: { in: staffRoles }

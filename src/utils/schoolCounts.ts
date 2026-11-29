@@ -21,6 +21,7 @@
 
 import { Prisma, Role, StudentStatus } from '@prisma/client';
 import prisma from '../config/db';
+import { NOT_SUPER_MANAGER, withoutSuperManagers } from './hiddenUsers';
 
 export const INACTIVE_STUDENT_STATUSES: StudentStatus[] = [
     StudentStatus.WITHDRAWN,
@@ -66,6 +67,8 @@ function yearRoleScope(academicYearId?: number | null): Prisma.UserRoleWhereInpu
 export function staffUserWhere(academicYearId?: number | null): Prisma.UserWhereInput {
     return {
         user_roles: { some: { role: { not: Role.PARENT }, ...yearRoleScope(academicYearId) } },
+        // Super Managers (owners / test accounts) are not counted as staff.
+        AND: [NOT_SUPER_MANAGER],
     };
 }
 
@@ -76,6 +79,7 @@ export async function countStaff(academicYearId?: number | null): Promise<number
 /** Prisma filter for teachers (TEACHER role in the year / global, or a timetable slot that year). */
 export function teacherUserWhere(academicYearId?: number | null): Prisma.UserWhereInput {
     return {
+        AND: [NOT_SUPER_MANAGER],
         OR: [
             { user_roles: { some: { role: Role.TEACHER, ...yearRoleScope(academicYearId) } } },
             {

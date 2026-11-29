@@ -13,6 +13,7 @@
 import { Router, Request, Response } from 'express';
 import prisma from '../../../config/db';
 import { authenticate, authorize } from '../middleware/auth.middleware';
+import { NOT_SUPER_MANAGER, withoutSuperManagers } from '../../../utils/hiddenUsers';
 
 const router = Router();
 
@@ -54,7 +55,7 @@ const toRow = (e: any, names: Map<number, string>) => {
 router.get('/staff', authenticate, authorize(READERS), async (_req: Request, res: Response) => {
     try {
         const users = await prisma.user.findMany({
-            where: { user_roles: { some: { role: { in: STAFF_ROLES as any } } } },
+            where: withoutSuperManagers({ user_roles: { some: { role: { in: STAFF_ROLES as any } } } }),
             select: { id: true, name: true, gender: true, user_roles: { select: { role: true } } },
             orderBy: { name: 'asc' },
         });

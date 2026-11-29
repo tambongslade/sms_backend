@@ -1,6 +1,7 @@
 import prisma from '../../../config/db';
 import { getCurrentAcademicYear } from '../../../utils/academicYear';
 import { SUBCLASS_MAX_STUDENTS } from '../../../utils/capacity';
+import { NOT_SUPER_MANAGER } from '../../../utils/hiddenUsers';
 import {
     activeEnrollmentWhere,
     countActiveStudents,
@@ -720,7 +721,7 @@ export async function getStaffOverview(academicYearId?: number): Promise<StaffOv
             countStaff(currentYear.id),
             countTeachers(currentYear.id),
             prisma.userRole.findMany({
-                where: { ...yearScope, role: { not: 'PARENT' } },
+                where: { ...yearScope, role: { not: 'PARENT' }, user: NOT_SUPER_MANAGER },
                 select: { role: true, user_id: true },
                 distinct: ['role', 'user_id']
             })

@@ -14,6 +14,7 @@
 import { Router, Request, Response } from 'express';
 import prisma from '../../../config/db';
 import { authenticate, authorize } from '../middleware/auth.middleware';
+import { NOT_SUPER_MANAGER, withoutSuperManagers } from '../../../utils/hiddenUsers';
 
 const router = Router();
 
@@ -56,10 +57,11 @@ export interface PersonnelRow {
 export async function listPersonnel(): Promise<{ personnel: PersonnelRow[]; removed: PersonnelRow[] }> {
     const [roleUsers, members] = await Promise.all([
         prisma.user.findMany({
-            where: { user_roles: { some: { role: { in: ROLE_ORDER as any } } } },
+            where: withoutSuperManagers({ user_roles: { some: { role: { in: ROLE_ORDER as any } } } }),
             select: { id: true, name: true, user_roles: { select: { role: true } } },
         }),
         prisma.adminAttendanceMember.findMany({
+            where: { user: NOT_SUPER_MANAGER },
             include: { user: { select: { id: true, name: true, user_roles: { select: { role: true } } } } },
         }),
     ]);
@@ -122,6 +124,7 @@ router.get('/users', authenticate, authorize(WRITERS), async (req: Request, res:
             where: {
                 OR: [{ name: { contains: q, mode: 'insensitive' } }, { matricule: { contains: q, mode: 'insensitive' } }],
                 user_roles: { some: { role: { not: 'PARENT' } } },
+                AND: [NOT_SUPER_MANAGER],
             },
             select: { id: true, name: true, matricule: true, user_roles: { select: { role: true } } },
             orderBy: { name: 'asc' },

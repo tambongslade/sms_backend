@@ -56,7 +56,15 @@ export const listDay = async (req: Request, res: Response): Promise<any> => {
             restrict_to_sub_class_ids: restriction ?? undefined,
         });
 
-        return res.json({ success: true, data });
+        // Why this caller cannot save this day (a dean: another day, or after 7 PM), or null.
+        let editLock: string | null = null;
+        try {
+            svc.assertTodayOnly(rolesOf(req), date);
+        } catch (e: any) {
+            editLock = String(e.message || '').replace(/^Access denied:\s*/i, '');
+        }
+
+        return res.json({ success: true, data: { ...data, edit_lock: editLock } });
     } catch (err: any) {
         console.error('Error listing teacher-period attendance day:', err);
         const status = /Access denied/i.test(err.message) ? 403 : 400;
@@ -222,10 +230,12 @@ export const weekOverview = async (req: Request, res: Response): Promise<any> =>
         const weekStart = parseDate(q.week_start ?? q.weekStart) ?? new Date();
         const academicYearId = q.academic_year_id ? parseInt(q.academic_year_id, 10) : undefined;
 
+        const yearId = Number.isFinite(academicYearId as number) ? (academicYearId as number) : undefined;
         const data = await svc.getWeekOverview({
             week_start: weekStart,
-            academic_year_id: Number.isFinite(academicYearId as number) ? (academicYearId as number) : undefined,
+            academic_year_id: yearId,
             viewer_id: req.user.id,
+            view_scope: await svc.getOverviewViewScope(req.user.id, rolesOf(req), yearId),
         });
         return res.json({ success: true, data });
     } catch (err: any) {
@@ -243,9 +253,14 @@ export const periodStats = async (req: Request, res: Response): Promise<any> => 
         const q = (req.finalQuery ?? req.query) as any;
         const anchor = parseDate(q.date) ?? new Date();
         const academicYearId = q.academic_year_id ? parseInt(q.academic_year_id, 10) : undefined;
+        const yearId = Number.isFinite(academicYearId as number) ? (academicYearId as number) : undefined;
         const data = await svc.getPeriodStats({
             anchor,
-            academic_year_id: Number.isFinite(academicYearId as number) ? (academicYearId as number) : undefined,
+            academic_year_id: yearId,
+            view_scope: await svc.getOverviewViewScope(req.user.id, rolesOf(req), yearId),
+            // Optional custom range (?from=YYYY-MM-DD&to=YYYY-MM-DD), returned as `custom`.
+            from: parseDate(q.from),
+            to: parseDate(q.to),
         });
         return res.json({ success: true, data });
     } catch (err: any) {

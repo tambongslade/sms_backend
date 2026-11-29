@@ -8,6 +8,7 @@ import { generateStaffMatricule } from '../../../utils/matriculeGenerator'; // I
 import { SUBCLASS_MAX_STUDENTS } from '../../../utils/capacity';
 import { computeWorkload } from '../../../utils/teacherWorkload';
 import { countActiveStudents, countStreams, countTeachers, INACTIVE_STUDENT_STATUSES } from '../../../utils/schoolCounts';
+import { NOT_SUPER_MANAGER, withoutSuperManagers } from '../../../utils/hiddenUsers';
 import * as disciplineService from './disciplineService'; // Import discipline service for SDM dashboard
 
 // Type definition for the input data for registering with roles
@@ -82,6 +83,9 @@ export async function getAllUsers(
     
     // Remove the includeRoles filter if present, as it's no longer needed
     delete processedFilters.includeRoles;
+
+    // Super Managers never appear on lists (unless that role is asked for explicitly).
+    if (filterOptions?.role !== 'SUPER_MANAGER') processedFilters.AND = [...(processedFilters.AND || []), NOT_SUPER_MANAGER];
 
     return paginate<User>(
         prisma.user,
@@ -261,9 +265,9 @@ export async function searchPersonnel(params: SearchPersonnelParams): Promise<Pa
     };
 
     const [total, data] = await Promise.all([
-        prisma.user.count({ where }),
+        prisma.user.count({ where: withoutSuperManagers(where) }),
         prisma.user.findMany({
-            where,
+            where: withoutSuperManagers(where),
             skip,
             take: limit,
             orderBy: { [sortBy]: sortOrder },
@@ -468,9 +472,9 @@ export async function searchTeachers(params: SearchTeachersParams): Promise<Pagi
     };
 
     const [countAll, rows] = await Promise.all([
-        prisma.user.count({ where }),
+        prisma.user.count({ where: withoutSuperManagers(where) }),
         prisma.user.findMany({
-            where,
+            where: withoutSuperManagers(where),
             ...(inMemory ? {} : { skip, take: limit }),
             orderBy: sortByWorkload ? { name: 'asc' } : { [sortBy]: sortOrder },
             include
@@ -1324,6 +1328,7 @@ export async function getAllTeachers(subjectId?: number): Promise<Teacher[]> {
     // Find users with TEACHER role
     const teachers = await prisma.user.findMany({
         where: {
+            AND: [NOT_SUPER_MANAGER],
             user_roles: {
                 some: {
                     role: 'TEACHER'
@@ -1378,7 +1383,7 @@ export async function getTeacherRoster(academicYearId?: number): Promise<Teacher
     const yearId = academicYearId ?? (await getAcademicYearId());
 
     const teachers = await prisma.user.findMany({
-        where: { user_roles: { some: { role: 'TEACHER' } } },
+        where: withoutSuperManagers({ user_roles: { some: { role: 'TEACHER' } } }),
         select: { id: true, name: true, matricule: true },
         orderBy: { name: 'asc' }
     });

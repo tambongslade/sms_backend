@@ -2,6 +2,7 @@ import prisma from '../../../config/db';
 import { getCurrentAcademicYear } from '../../../utils/academicYear';
 import { getTeacherWorkloads } from '../../../utils/teacherWorkload';
 import { paginate, PaginationOptions, PaginatedResult } from '../../../utils/pagination';
+import { NOT_SUPER_MANAGER, withoutSuperManagers } from '../../../utils/hiddenUsers';
 
 // Types for HOD operations
 export interface DepartmentOverview {
@@ -299,7 +300,7 @@ export async function getTeachersInDepartment(
 
     const [teachers, total] = await Promise.all([
         prisma.user.findMany({
-            where: whereClause,
+            where: withoutSuperManagers(whereClause),
             include: {
                 subject_teachers: {
                     where: {
@@ -313,7 +314,7 @@ export async function getTeachersInDepartment(
             skip,
             take: limit
         }),
-        prisma.user.count({ where: whereClause })
+        prisma.user.count({ where: withoutSuperManagers(whereClause) })
     ]);
 
     const meta = {

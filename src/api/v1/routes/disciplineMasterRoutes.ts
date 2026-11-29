@@ -4,6 +4,7 @@ import { authenticate } from '../middleware/auth.middleware';
 import { authorize } from '../middleware/auth.middleware';
 import * as disciplineMasterController from '../controllers/disciplineMasterController';
 import * as teacherPeriodAttendanceController from '../controllers/teacherPeriodAttendanceController';
+import { ALL_SECTOR_EMAILS } from '../services/teacherPeriodAttendanceService';
 
 const router = express.Router();
 
@@ -19,21 +20,18 @@ const TEACHER_ATTENDANCE_ROLES = [
 // Apply authentication to all routes
 router.use(authenticate);
 
-// Teachers Attendance Overview (+ its statistics): Super Managers and these accounts only,
-// matched by email so it works the same on the school and online servers.
-// Override with TEACHER_OVERVIEW_EMAILS=a@x,b@y. Mirrors the frontend menu rule.
-const TEACHER_OVERVIEW_EMAILS = (process.env.TEACHER_OVERVIEW_EMAILS || 'pewingh@gmail.com')
-    .split(',')
-    .map(e => e.trim().toLowerCase())
-    .filter(Boolean);
+// Teachers Attendance Overview (+ its statistics): Super Managers, every Dean of Discipline
+// (who sees only their own sector, see getOverviewViewScope) and the all-sector accounts
+// (TEACHER_OVERVIEW_EMAILS, matched by email so it works the same on both servers).
+// Mirrors the frontend menu rule.
 const teacherOverviewAccess = async (req: Request, res: Response, next: NextFunction) => {
     try {
         const user: any = (req as any).user;
         const roles: string[] = user?.role || [];
-        if (roles.includes('SUPER_MANAGER')) return next();
+        if (roles.includes('SUPER_MANAGER') || roles.includes('DEAN_OF_DISCIPLINE')) return next();
         if (user?.id) {
             const row = await prisma.user.findUnique({ where: { id: user.id }, select: { email: true } });
-            if (row?.email && TEACHER_OVERVIEW_EMAILS.includes(row.email.trim().toLowerCase())) return next();
+            if (row?.email && ALL_SECTOR_EMAILS.includes(row.email.trim().toLowerCase())) return next();
         }
         return res.status(403).json({ success: false, error: 'The Teachers Attendance Overview is not available for your account.' });
     } catch (error: any) {

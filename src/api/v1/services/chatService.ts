@@ -10,6 +10,7 @@ import {
 import { sendNotification } from './notificationService';
 import { PARENT_CONTACTABLE_ROLES } from '../../../utils/roleHierarchy';
 import { classifyChatMimeType } from '../../../utils/fileUpload';
+import { NOT_SUPER_MANAGER, withoutSuperManagers } from '../../../utils/hiddenUsers';
 
 // ---------- Types ----------
 
@@ -742,7 +743,7 @@ export async function searchContacts(
     }
 
     const users = await prisma.user.findMany({
-        where,
+        where: withoutSuperManagers(where),
         select: CONTACT_SELECT,
         orderBy: [{ name: 'asc' }],
         take: limit,

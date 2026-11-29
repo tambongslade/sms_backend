@@ -3,6 +3,7 @@ import { MessageStatus } from '@prisma/client';
 import { getCurrentAcademicYear } from '../../../utils/academicYear';
 import { sendNotification } from './notificationService';
 import { notifyIfReceiverIsParent } from './parentService';
+import { NOT_SUPER_MANAGER, withoutSuperManagers } from '../../../utils/hiddenUsers';
 
 export interface CreateMessageData {
     senderId: number;
@@ -772,7 +773,7 @@ export async function getUsersByRole(currentUserId: number, targetRole?: string)
         }
 
         const users = await prisma.user.findMany({
-            where: whereClause,
+            where: withoutSuperManagers(whereClause),
             select: {
                 id: true,
                 name: true,
