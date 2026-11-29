@@ -381,6 +381,7 @@ export async function getPerformanceMetrics(academicYearId?: number): Promise<Pe
                     }
                 },
                 teacher_periods: {
+                    where: { valid_to: null }, // current timetable
                     include: {
                         teacher: true
                     },
@@ -431,7 +432,7 @@ export async function getPerformanceMetrics(academicYearId?: number): Promise<Pe
             where: teacherUserWhere(currentYear.id),
             include: {
                 teacher_periods: {
-                    where: { academic_year_id: currentYear.id },
+                    where: { academic_year_id: currentYear.id, valid_to: null }, // current timetable
                     include: {
                         sub_class: {
                             include: {

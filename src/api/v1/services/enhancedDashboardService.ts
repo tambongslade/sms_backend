@@ -201,7 +201,7 @@ async function getTeacherAnalytics(yearId?: number) {
         },
         include: {
             subject_teachers: { include: { subject: true } },
-            teacher_periods: true
+            teacher_periods: { where: { valid_to: null } } // current timetable
         }
     });
 

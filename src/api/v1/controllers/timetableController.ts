@@ -3,6 +3,12 @@ import prisma from '../../../config/db';
 import * as academicYearService from '../services/academicYearService';
 import * as timetableService from '../services/timetableService'; // Import the new service
 
+/** ?date=YYYY-MM-DD: show the timetable as it was that day (timetable history). */
+const asOfDate = (req: Request): { date: string } | undefined => {
+    const raw = String((req.query as any).date ?? (req as any).finalQuery?.date ?? '').trim();
+    return /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(raw) ? { date: raw } : undefined;
+};
+
 /**
  * Get timetable for a specific sub_class
  */
@@ -21,7 +27,7 @@ export const getSubclassTimetable = async (req: Request, res: Response): Promise
         let academicYearId = req.finalQuery.academic_year_id ?
             parseInt(req.finalQuery.academic_year_id as string) : undefined;
 
-        const result = await timetableService.getSubclassTimetable(subclassId, academicYearId);
+        const result = await timetableService.getSubclassTimetable(subclassId, academicYearId, asOfDate(req));
 
         res.json({
             success: true,
@@ -136,7 +142,7 @@ export const getFullSchoolTimetable = async (req: Request, res: Response): Promi
             }
         }
 
-        const fullTimetable = await timetableService.getFullSchoolTimetable(academicYearId);
+        const fullTimetable = await timetableService.getFullSchoolTimetable(academicYearId, asOfDate(req));
 
         res.json({
             success: true,
@@ -266,5 +272,20 @@ export const exportTeacherTimetablePdf = async (req: Request, res: Response): Pr
     } catch (error: any) {
         console.error('Error exporting teacher timetable PDF:', error);
         res.status(500).json({ success: false, error: error.message });
+    }
+};
+/**
+ * The days the timetable changed, newest first (timetable history "save points").
+ * @route GET /timetables/changes?academicYearId=
+ */
+export const getTimetableChanges = async (req: Request, res: Response): Promise<void> => {
+    try {
+        const raw = (req.query.academicYearId ?? (req as any).finalQuery?.academic_year_id) as string | undefined;
+        const academicYearId = raw ? parseInt(raw, 10) : undefined;
+        const data = await timetableService.getTimetableChanges(Number.isFinite(academicYearId as number) ? academicYearId : undefined);
+        res.json({ success: true, data });
+    } catch (error: any) {
+        console.error('Error listing timetable changes:', error);
+        res.status(500).json({ success: false, error: error.message || 'Could not list the timetable changes.' });
     }
 };

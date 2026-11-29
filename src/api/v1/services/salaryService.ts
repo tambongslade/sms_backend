@@ -22,6 +22,7 @@ import prisma, {
 } from '../../../config/db';
 import { getAcademicYearId } from '../../../utils/academicYear';
 import * as notificationService from './notificationService';
+import { activeBetween, isActiveOnIso } from '../../../utils/timetableValidity';
 
 /** Fire-and-forget notification helper — never fails the outer request. */
 function notifyAsync(fn: () => Promise<unknown>) {
@@ -940,7 +941,14 @@ async function computeSalaryTotalsForProfile(
 
     if (profile.salary_type === 'TEACHER_HOURLY') {
         const teacherPeriods = await prisma.teacherPeriod.findMany({
-            where: { teacher_id: profile.user_id, academic_year_id: period.academic_year_id },
+            where: {
+                teacher_id: profile.user_id,
+                academic_year_id: period.academic_year_id,
+                // Every version of the timetable used in the pay period (timetable history).
+                ...(dates.length
+                    ? activeBetween(new Date(Math.min(...dates.map((d) => d.getTime()))), new Date(Math.max(...dates.map((d) => d.getTime()))))
+                    : { valid_to: null }),
+            },
             include: { period: true },
         });
 
@@ -973,6 +981,7 @@ async function computeSalaryTotalsForProfile(
             const dow = dateToDow.get(key)!;
             const scheduled = byDow.get(dow) ?? [];
             for (const tp of scheduled) {
+                if (!isActiveOnIso(tp, key)) continue; // not in the timetable that day
                 const hours = periodDurationHours(tp.period.start_time, tp.period.end_time);
                 hoursExpected += hours;
                 const att = attMap.get(`${tp.id}|${key}`);

@@ -13,6 +13,7 @@ import prisma, {
 } from '../../../config/db';
 import { getAcademicYearId } from '../../../utils/academicYear';
 import { getFullSchoolTimetable } from './timetableService';
+import { activeOn, isActiveOnIso } from '../../../utils/timetableValidity';
 import { NOT_SUPER_MANAGER, withoutSuperManagers } from '../../../utils/hiddenUsers';
 
 const DAY_INDEX_TO_ENUM: DayOfWeek[] = [
@@ -130,6 +131,8 @@ export async function listDayAttendance(opts: {
             academic_year_id: yearId,
             period: { day_of_week: dow },
             ...(subClassFilter !== undefined && { sub_class_id: subClassFilter as any }),
+            // The timetable as it was that day (timetable history).
+            ...activeOn(dateOnly),
         },
         include: {
             period: true,
@@ -226,6 +229,9 @@ export async function upsertAttendance(input: {
             throw new Error(
                 `TeacherPeriod ${entry.teacher_period_id} is scheduled on ${tp.period.day_of_week}, not ${dow}`
             );
+        }
+        if (!isActiveOnIso(tp, dateOnly.toISOString().slice(0, 10))) {
+            throw new Error(`TeacherPeriod ${entry.teacher_period_id} was not in the timetable on that day`);
         }
         if (input.restrict_to_sub_class_ids && !input.restrict_to_sub_class_ids.includes(tp.sub_class_id)) {
             throw new Error(
@@ -399,8 +405,9 @@ export async function getWeekOverview(opts: {
     const weekEnd = new Date(weekStart.getTime() + 6 * 86400000);
 
     const scope = opts.view_scope ?? null;
+    const weekDates = Object.fromEntries(days.map((d) => [d.day_of_week, d.date]));
     const [fullTimetable, attendances, mine] = await Promise.all([
-        getFullSchoolTimetable(yearId),
+        getFullSchoolTimetable(yearId, { weekDates }),
         prisma.teacherPeriodAttendance.findMany({
             where: {
                 academic_year_id: yearId,
@@ -575,6 +582,7 @@ export async function markAllPresentForDay(input: {
             teacher_id: { not: null },
             period: { day_of_week: dow },
             ...(scope && { sub_class_id: { in: scope } }),
+            ...activeOn(dateOnly),
         },
         select: { id: true },
     });
@@ -710,7 +718,9 @@ export async function getPeriodStats(opts: {
     }
 
     const [fullTimetable, attendances, terms] = await Promise.all([
-        getFullSchoolTimetable(yearId),
+        // Every version of the timetable used in the range (timetable history); each slot
+        // is counted only on the days it was in the timetable.
+        getFullSchoolTimetable(yearId, { from, to }),
         prisma.teacherPeriodAttendance.findMany({
             where: { academic_year_id: yearId, date: { gte: from, lte: to } },
             select: { teacher_period_id: true, date: true, status: true },
@@ -744,6 +754,8 @@ export async function getPeriodStats(opts: {
         id: number; teacherId: number; teacherName: string; subClassId: number; classId: number;
         /** "08:00-09:00": the time of the period, to spot one teacher taking several classes at once. */
         time: string;
+        validFrom: string | null;
+        validTo: string | null;
     };
     const slotsByDay = new Map<string, Slot[]>();
     const subClassInfo = new Map<number, { id: number; name: string; class_name: string }>();
@@ -757,6 +769,7 @@ export async function getPeriodStats(opts: {
                 id: s.id, teacherId: s.teacherId, teacherName: s.teacherName || '',
                 subClassId: block.subClass.id, classId: block.subClass.classId,
                 time: `${s.periodStartTime ?? ''}-${s.periodEndTime ?? ''}`,
+                validFrom: s.validFrom, validTo: s.validTo,
             });
             slotsByDay.set(s.day, list);
         }
@@ -781,6 +794,7 @@ export async function getPeriodStats(opts: {
             const iso = isoDay(date);
             for (const slot of slotsByDay.get(dayOfWeekFromDate(date)) ?? []) {
                 if (!isSchoolDay(iso, slot.classId)) continue;
+                if (!isActiveOnIso(slot, iso)) continue; // not in the timetable that day
                 const status = statusByKey.get(`${slot.id}|${iso}`);
                 const field: keyof PeriodCounts = status === 'PRESENT' ? 'present' : status === 'LATE' ? 'late' : status === 'ABSENT' ? 'absent'
                     : iso <= today ? 'not_recorded' : 'upcoming';

@@ -28,6 +28,7 @@ import {
 } from '@prisma/client';
 import * as dotenv from 'dotenv';
 import { enqueueChange, ensureOutboxTables, isOutboxEnabled } from '../sync/outbox';
+import { whereMentions } from '../utils/timetableValidity';
 
 // Ensure environment variables are loaded
 dotenv.config();
@@ -42,6 +43,23 @@ if (process.env.NODE_ENV === 'production') {
 console.log(`Using database URL for ${process.env.NODE_ENV} environment`);
 
 const prisma = new PrismaClient();
+
+// Timetable history (utils/timetableValidity.ts): plain reads of TeacherPeriod see only the
+// current timetable (valid_to IS NULL). Queries that say something about valid_from /
+// valid_to choose for themselves; reads by id or by updated_at (lookups, the server sync)
+// see every row.
+const TIMETABLE_READS = new Set(['findMany', 'findFirst', 'findFirstOrThrow', 'count', 'groupBy', 'aggregate']);
+prisma.$use(async (params, next) => {
+    if (params.model === 'TeacherPeriod' && TIMETABLE_READS.has(params.action)) {
+        params.args = params.args ?? {};
+        const where = params.args.where;
+        const byIdOrSync = where && typeof where === 'object' && ('id' in where || 'updated_at' in where);
+        if (!byIdOrSync && !whereMentions(where, ['valid_to', 'valid_from'])) {
+            params.args.where = where ? { AND: [where, { valid_to: null }] } : { valid_to: null };
+        }
+    }
+    return next(params);
+});
 
 // Sync attribution: stamp server_id on every write to a synced table so the
 // sync manager can tell "record was written by THIS server" apart from

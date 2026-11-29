@@ -375,6 +375,7 @@ export async function searchTeachers(params: SearchTeachersParams): Promise<Pagi
             teacher_periods: {
                 some: {
                     sub_class_id: params.sub_class_id,
+                    valid_to: null, // current timetable
                     ...(academicYearId ? { academic_year_id: academicYearId } : {})
                 }
             }
@@ -411,7 +412,7 @@ export async function searchTeachers(params: SearchTeachersParams): Promise<Pagi
                 { subject_teachers: { some: {} } },
                 {
                     teacher_periods: {
-                        some: academicYearId ? { academic_year_id: academicYearId } : {}
+                        some: { valid_to: null, ...(academicYearId ? { academic_year_id: academicYearId } : {}) }
                     }
                 }
             ]
@@ -420,7 +421,7 @@ export async function searchTeachers(params: SearchTeachersParams): Promise<Pagi
         where.AND.push({ subject_teachers: { none: {} } });
         where.AND.push({
             teacher_periods: {
-                none: academicYearId ? { academic_year_id: academicYearId } : {}
+                none: { valid_to: null, ...(academicYearId ? { academic_year_id: academicYearId } : {}) }
             }
         });
     }
@@ -453,7 +454,7 @@ export async function searchTeachers(params: SearchTeachersParams): Promise<Pagi
             }
         },
         teacher_periods: {
-            where: academicYearId ? { academic_year_id: academicYearId } : {},
+            where: { valid_to: null, ...(academicYearId ? { academic_year_id: academicYearId } : {}) }, // current timetable
             select: {
                 sub_class_id: true,
                 subject_id: true,

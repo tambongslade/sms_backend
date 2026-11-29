@@ -16,6 +16,9 @@ router.get('/full-school',
     timetableController.getFullSchoolTimetable
 );
 
+// GET /timetables/changes?academicYearId= - The days the timetable changed (timetable history)
+router.get('/changes', authenticate, timetableController.getTimetableChanges);
+
 // GET /timetables/subclass/:subclassId/export - Export subclass timetable as Excel
 router.get('/subclass/:subclassId/export', authenticate, timetableController.exportSubclassTimetable);
 

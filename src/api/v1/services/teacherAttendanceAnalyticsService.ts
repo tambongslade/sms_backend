@@ -208,7 +208,8 @@ export async function getTeacherAttendanceDetails(
                 },
                 teacher_periods: {
                     where: {
-                        academic_year_id: academicYearIdValue
+                        academic_year_id: academicYearIdValue,
+                        valid_to: null // current timetable
                     }
                 }
             },

@@ -9,6 +9,7 @@ import ejs from 'ejs';
 import fs from 'fs';
 import path from 'path';
 import * as PuppeteerManager from '../../../utils/puppeteerManager';
+import { activeBetween, activeOn, dayOnly, isoDay, schoolTodayDate } from '../../../utils/timetableValidity';
 
 // ---------- Types ----------
 
@@ -50,6 +51,46 @@ export interface TimetableSlotOutput {
     subjectCategory: string | null;
     teacherId: number | null;
     teacherName: string | null;
+    /** Timetable history: first / last day this assignment applies (null = open). */
+    validFrom: string | null;
+    validTo: string | null;
+}
+
+/**
+ * Which version of the timetable to read (timetable history):
+ *   date       - the timetable as it was on that day
+ *   from + to  - every version used on at least one day of the range (each slot carries
+ *                validFrom / validTo, so the caller picks the right one per day)
+ *   weekOf     - for a Monday-Sunday week: each weekday gets the slots of its own date
+ * Nothing = the current timetable.
+ */
+export interface TimetableWhen {
+    date?: Date | string;
+    from?: Date | string;
+    to?: Date | string;
+    weekDates?: Partial<Record<DayOfWeek, Date | string>>;
+}
+
+function versionWhere(when?: TimetableWhen): any {
+    if (!when) return { valid_to: null };
+    if (when.date) return activeOn(when.date);
+    if (when.weekDates) {
+        const ds = Object.values(when.weekDates).filter(Boolean).map(d => dayOnly(d as any).getTime());
+        if (ds.length) return activeBetween(new Date(Math.min(...ds)), new Date(Math.max(...ds)));
+    }
+    if (when.from && when.to) return activeBetween(when.from, when.to);
+    return { valid_to: null };
+}
+
+/** For a week view: keep each row only if it applies on the date of its own weekday. */
+function keepForWeek<T extends { valid_from: Date | null; valid_to: Date | null; period: { day_of_week: DayOfWeek } }>(rows: T[], when?: TimetableWhen): T[] {
+    if (!when?.weekDates) return rows;
+    return rows.filter(r => {
+        const d = when.weekDates![r.period.day_of_week];
+        if (!d) return r.valid_to === null;
+        const iso = isoDay(dayOnly(d as any));
+        return (!r.valid_from || isoDay(r.valid_from) <= iso) && (!r.valid_to || isoDay(r.valid_to) >= iso);
+    });
 }
 
 export interface SubclassTimetableResult {
@@ -120,7 +161,9 @@ const toSlotOutput = (tp: any): TimetableSlotOutput => ({
     subjectName: tp.subject?.name ?? null,
     subjectCategory: tp.subject?.category ?? null,
     teacherId: tp.teacher?.id ?? null,
-    teacherName: tp.teacher?.name ?? null
+    teacherName: tp.teacher?.name ?? null,
+    validFrom: tp.valid_from ? isoDay(tp.valid_from) : null,
+    validTo: tp.valid_to ? isoDay(tp.valid_to) : null
 });
 
 /**
@@ -143,7 +186,7 @@ const intervalsOverlap = (aStart: string, aEnd: string, bStart: string, bEnd: st
  * Full-school timetable, grouped by subclass so each subclass can render its
  * own period columns even when different bell schedules coexist.
  */
-export async function getFullSchoolTimetable(academicYearId?: number): Promise<FullSchoolTimetable> {
+export async function getFullSchoolTimetable(academicYearId?: number, when?: TimetableWhen): Promise<FullSchoolTimetable> {
     const currentYear = academicYearId
         ? await prisma.academicYear.findUnique({ where: { id: academicYearId } })
         : await getCurrentAcademicYear();
@@ -161,7 +204,7 @@ export async function getFullSchoolTimetable(academicYearId?: number): Promise<F
             orderBy: [{ class: { name: 'asc' } }, { name: 'asc' }]
         }),
         prisma.teacherPeriod.findMany({
-            where: { academic_year_id: currentYear.id },
+            where: { academic_year_id: currentYear.id, ...versionWhere(when) },
             include: {
                 period: true,
                 teacher: true,
@@ -177,7 +220,7 @@ export async function getFullSchoolTimetable(academicYearId?: number): Promise<F
     }
 
     const slotsBySubclass = new Map<number, TimetableSlotOutput[]>();
-    for (const tp of teacherPeriods) {
+    for (const tp of keepForWeek(teacherPeriods, when)) {
         const arr = slotsBySubclass.get(tp.sub_class_id) ?? [];
         arr.push(toSlotOutput(tp));
         slotsBySubclass.set(tp.sub_class_id, arr);
@@ -212,7 +255,7 @@ export async function getFullSchoolTimetable(academicYearId?: number): Promise<F
  * Subclass timetable — returns the class's own period grid (every slot, even
  * empty ones) plus the teacher assignments filled in.
  */
-export async function getSubclassTimetable(subclassId: number, academicYearId?: number): Promise<SubclassTimetableResult> {
+export async function getSubclassTimetable(subclassId: number, academicYearId?: number, when?: TimetableWhen): Promise<SubclassTimetableResult> {
     const sub_class = await prisma.subClass.findUnique({
         where: { id: subclassId },
         include: { class: { include: { period_set: true } } }
@@ -236,7 +279,7 @@ export async function getSubclassTimetable(subclassId: number, academicYearId?: 
             })
             : Promise.resolve([]),
         prisma.teacherPeriod.findMany({
-            where: { sub_class_id: subclassId, academic_year_id: yearId },
+            where: { sub_class_id: subclassId, academic_year_id: yearId, ...versionWhere(when) },
             include: {
                 period: true,
                 teacher: true,
@@ -321,9 +364,17 @@ export async function bulkUpdateTimetable(
 
     const result: BulkUpdateTimetableResult = { updated: 0, created: 0, deleted: 0, errors: [], warnings: [] };
 
-    for (const slot of slots) {
-        const { period_id, subject_id, teacher_id } = slot;
+    // Timetable history: a change applies from today. The rows being replaced are closed
+    // (valid_to = yesterday), never deleted, so past days keep their timetable and the
+    // attendance recorded against it (utils/timetableValidity.ts).
+    const today = schoolTodayDate();
+    const yesterday = new Date(today.getTime() - 86400000);
 
+    // Each period sent is the slot's full new content: every assignment it should hold
+    // from today (none = cleared). Group the entries by period.
+    const byPeriod = new Map<number, BulkUpdateTimetableSlotInput[]>();
+    for (const slot of slots) {
+        const { period_id } = slot;
         if (period_id === undefined || period_id === null) {
             result.errors.push({ periodId: period_id || 0, error: 'Missing required field: period_id' });
             continue;
@@ -333,7 +384,12 @@ export async function bulkUpdateTimetable(
             result.errors.push({ periodId: period_id, error: 'Invalid period_id format' });
             continue;
         }
+        const list = byPeriod.get(parsedPeriodId) ?? [];
+        list.push(slot);
+        byPeriod.set(parsedPeriodId, list);
+    }
 
+    for (const [parsedPeriodId, entries] of byPeriod) {
         try {
             const period = await prisma.period.findUnique({
                 where: { id: parsedPeriodId },
@@ -360,88 +416,73 @@ export async function bulkUpdateTimetable(
                 continue;
             }
 
-            // ---- Clear assignment ----
-            if ((subject_id === null || subject_id === undefined) && (teacher_id === null || teacher_id === undefined)) {
-                const existing = await prisma.teacherPeriod.findMany({
-                    where: { sub_class_id: subclassId, period_id: period.id, academic_year_id: academicYearId }
-                });
-                for (const a of existing) {
-                    await prisma.teacherPeriod.delete({ where: { id: a.id } });
-                    result.deleted++;
+            // What the slot should hold from today. An entry with neither subject nor
+            // teacher means "clear the slot".
+            const wanted: { subjectId: number; teacherId: number | null }[] = [];
+            let invalid: string | null = null;
+            for (const { subject_id, teacher_id } of entries) {
+                if ((subject_id === null || subject_id === undefined) && (teacher_id === null || teacher_id === undefined)) continue;
+                // subject_id is still required — a slot without a subject has nothing to teach.
+                // Teacher is optional so a slot can be reserved for a subject first.
+                if (subject_id === undefined || subject_id === null) {
+                    invalid = 'subject_id is required (pass both null to clear the slot)';
+                    break;
                 }
-                continue;
-            }
-
-            // subject_id is still required — a slot without a subject has nothing
-            // to teach. Teacher is optional so a slot can be reserved for a
-            // subject before its teacher is decided.
-            if (subject_id === undefined || subject_id === null) {
-                result.errors.push({ periodId: parsedPeriodId, error: 'subject_id is required (pass both null to clear the slot)' });
-                continue;
-            }
-
-            const parsedSubjectId = parseInt(subject_id as any);
-            if (isNaN(parsedSubjectId)) {
-                result.errors.push({ periodId: parsedPeriodId, error: 'Invalid subject_id format' });
-                continue;
-            }
-
-            let parsedTeacherId: number | null = null;
-            if (teacher_id !== null && teacher_id !== undefined) {
-                parsedTeacherId = parseInt(teacher_id as any);
-                if (isNaN(parsedTeacherId)) {
-                    result.errors.push({ periodId: parsedPeriodId, error: 'Invalid teacher_id format' });
-                    continue;
+                const parsedSubjectId = parseInt(subject_id as any);
+                if (isNaN(parsedSubjectId)) {
+                    invalid = 'Invalid subject_id format';
+                    break;
+                }
+                let parsedTeacherId: number | null = null;
+                if (teacher_id !== null && teacher_id !== undefined) {
+                    parsedTeacherId = parseInt(teacher_id as any);
+                    if (isNaN(parsedTeacherId)) {
+                        invalid = 'Invalid teacher_id format';
+                        break;
+                    }
+                }
+                if (!wanted.some(w => w.subjectId === parsedSubjectId && w.teacherId === parsedTeacherId)) {
+                    wanted.push({ subjectId: parsedSubjectId, teacherId: parsedTeacherId });
                 }
             }
+            if (invalid) {
+                result.errors.push({ periodId: parsedPeriodId, error: invalid });
+                continue;
+            }
 
-            // Only BREAK slots are unbookable. Every other slot (including
-            // former PREP times, now reclassified as TEACHING) can hold a
-            // teaching assignment — practicals often live in those windows.
+            // Only BREAK slots are unbookable. Every other slot (including former PREP
+            // times, now reclassified as TEACHING) can hold a teaching assignment.
             const periodType = (period as any).type ?? (period.is_break ? 'BREAK' : 'TEACHING');
-            if (periodType === 'BREAK') {
-                result.errors.push({
-                    periodId: parsedPeriodId,
-                    error: 'Cannot assign teachers to a BREAK period'
-                });
+            if (wanted.length > 0 && periodType === 'BREAK') {
+                result.errors.push({ periodId: parsedPeriodId, error: 'Cannot assign teachers to a BREAK period' });
                 continue;
             }
 
-            if (parsedTeacherId !== null) {
+            for (const w of wanted) {
+                if (w.teacherId === null) continue;
                 const canTeachSubject = await prisma.subjectTeacher.findFirst({
-                    where: { subject_id: parsedSubjectId, teacher_id: parsedTeacherId }
+                    where: { subject_id: w.subjectId, teacher_id: w.teacherId }
                 });
                 if (!canTeachSubject) {
-                    result.errors.push({
-                        periodId: parsedPeriodId,
-                        error: `Teacher ${parsedTeacherId} is not authorized to teach subject ${parsedSubjectId}`
-                    });
-                    continue;
+                    invalid = `Teacher ${w.teacherId} is not authorized to teach subject ${w.subjectId}`;
+                    break;
                 }
 
                 // ---- Time-overlap clash detection ----
-                // Look at every TeacherPeriod the teacher already has this day in
-                // this academic year (any subclass, any period set), and flag any
-                // whose [start,end) intersects the incoming slot.
+                // Every slot the teacher has this day in the current timetable (any
+                // subclass, any period set) whose [start,end) intersects this one.
                 const teacherSameDay = await prisma.teacherPeriod.findMany({
                     where: {
-                        teacher_id: parsedTeacherId,
+                        teacher_id: w.teacherId,
                         academic_year_id: academicYearId,
                         period: { day_of_week: period.day_of_week },
-                        NOT: {
-                            AND: [
-                                { sub_class_id: subclassId },
-                                { period_id: period.id }
-                            ]
-                        }
+                        NOT: { AND: [{ sub_class_id: subclassId }, { period_id: period.id }] }
                     },
                     include: { period: { include: { period_set: true } }, sub_class: true }
                 });
-
                 const clash = teacherSameDay.find(tp =>
                     intervalsOverlap(period.start_time, period.end_time, tp.period.start_time, tp.period.end_time)
                 );
-
                 if (clash) {
                     result.warnings.push({
                         periodId: parsedPeriodId,
@@ -460,44 +501,138 @@ export async function bulkUpdateTimetable(
                     // Fall through — still persist so the caller keeps their edit.
                 }
             }
-
-            const existingAssignment = await prisma.teacherPeriod.findFirst({
-                where: {
-                    sub_class_id: subclassId,
-                    period_id: period.id,
-                    subject_id: parsedSubjectId,
-                    academic_year_id: academicYearId
-                }
-            });
-
-            if (existingAssignment) {
-                await prisma.teacherPeriod.update({
-                    where: { id: existingAssignment.id },
-                    data: { teacher_id: parsedTeacherId, subject_id: parsedSubjectId, assigned_by_id: assignedById }
-                });
-                result.updated++;
-            } else {
-                await prisma.teacherPeriod.create({
-                    data: {
-                        teacher_id: parsedTeacherId,
-                        subject_id: parsedSubjectId,
-                        sub_class_id: subclassId,
-                        period_id: period.id,
-                        academic_year_id: academicYearId,
-                        assigned_by_id: assignedById
-                    }
-                });
-                result.created++;
+            if (invalid) {
+                result.errors.push({ periodId: parsedPeriodId, error: invalid });
+                continue;
             }
 
+            // The slot as it is in the timetable now.
+            const current = await prisma.teacherPeriod.findMany({
+                where: { sub_class_id: subclassId, period_id: period.id, academic_year_id: academicYearId, valid_to: null }
+            });
+
+            // Keep what is unchanged; close what goes; open what is new.
+            const toAdd = [...wanted];
+            const toClose: number[] = [];
+            for (const row of current) {
+                const i = toAdd.findIndex(w => w.subjectId === row.subject_id && w.teacherId === row.teacher_id);
+                if (i >= 0) toAdd.splice(i, 1);
+                else toClose.push(row.id);
+            }
+            if (toClose.length === 0 && toAdd.length === 0) continue; // nothing changed
+
+            await prisma.$transaction(async (tx) => {
+                if (toClose.length) {
+                    await tx.teacherPeriod.updateMany({
+                        where: { id: { in: toClose } },
+                        data: { valid_to: yesterday, ended_by_id: assignedById }
+                    });
+                }
+                for (const w of toAdd) {
+                    await tx.teacherPeriod.create({
+                        data: {
+                            teacher_id: w.teacherId,
+                            subject_id: w.subjectId,
+                            sub_class_id: subclassId,
+                            period_id: period.id,
+                            academic_year_id: academicYearId,
+                            assigned_by_id: assignedById,
+                            valid_from: today
+                        }
+                    });
+                }
+            });
+            // A teacher swapped in the same slot reads as one update.
+            const swapped = Math.min(toClose.length, toAdd.length);
+            result.updated += swapped;
+            result.deleted += toClose.length - swapped;
+            result.created += toAdd.length - swapped;
+
             // Marks are keyed by SubClassSubject; keep it in step with the timetable.
-            await subjectService.ensureSubClassSubjectLink(subclassId, parsedSubjectId);
+            for (const w of toAdd) await subjectService.ensureSubClassSubjectLink(subclassId, w.subjectId);
         } catch (error: any) {
             console.error(`Error processing slot for period ${parsedPeriodId}:`, error);
             result.errors.push({ periodId: parsedPeriodId, error: error.message });
         }
     }
     return result;
+}
+
+// ---------- Timetable history: the days it changed ----------
+
+export interface TimetableChangeDay {
+    /** The first day the new timetable applied (YYYY-MM-DD). */
+    date: string;
+    /** Assignments that started that day / that stopped the day before. */
+    added: number;
+    removed: number;
+    subClasses: string[];
+    changedBy: string[];
+}
+
+/**
+ * The "save points" of the timetable: every day from which it changed, newest first.
+ * Between two of these days the timetable stayed the same.
+ */
+export async function getTimetableChanges(academicYearId?: number): Promise<{ academicYearId: number; changes: TimetableChangeDay[] }> {
+    const year = academicYearId
+        ? await prisma.academicYear.findUnique({ where: { id: academicYearId } })
+        : await getCurrentAcademicYear();
+    if (!year) throw new Error('No active academic year found');
+
+    const rows = await prisma.teacherPeriod.findMany({
+        where: {
+            academic_year_id: year.id,
+            OR: [{ valid_from: { not: null } }, { valid_to: { not: null } }]
+        },
+        select: {
+            valid_from: true, valid_to: true, assigned_by_id: true, ended_by_id: true,
+            sub_class: { select: { name: true } }
+        }
+    });
+
+    const days = new Map<string, { added: number; removed: number; subClasses: Set<string>; by: Set<number> }>();
+    const at = (iso: string) => {
+        let d = days.get(iso);
+        if (!d) {
+            d = { added: 0, removed: 0, subClasses: new Set(), by: new Set() };
+            days.set(iso, d);
+        }
+        return d;
+    };
+    for (const r of rows) {
+        const from = r.valid_from ? r.valid_from.toISOString().slice(0, 10) : null;
+        const end = r.valid_to ? new Date(r.valid_to.getTime() + 86400000).toISOString().slice(0, 10) : null;
+        // Added and taken off again the same day: it never applied to any day.
+        if (from && end && from >= end) continue;
+        if (from) {
+            const d = at(from);
+            d.added++;
+            d.subClasses.add(r.sub_class.name);
+            d.by.add(r.assigned_by_id);
+        }
+        if (end) {
+            const d = at(end);
+            d.removed++;
+            d.subClasses.add(r.sub_class.name);
+            if (r.ended_by_id) d.by.add(r.ended_by_id);
+        }
+    }
+    const userIds = Array.from(new Set(Array.from(days.values()).flatMap(d => Array.from(d.by))));
+    const names = new Map(
+        (userIds.length ? await prisma.user.findMany({ where: { id: { in: userIds } }, select: { id: true, name: true } }) : [])
+            .map(u => [u.id, u.name])
+    );
+    const changes = Array.from(days.entries())
+        .map(([date, d]) => ({
+            date,
+            added: d.added,
+            removed: d.removed,
+            subClasses: Array.from(d.subClasses).sort(),
+            changedBy: Array.from(d.by).map(id => names.get(id) || `#${id}`)
+        }))
+        .sort((a, b) => b.date.localeCompare(a.date));
+    return { academicYearId: year.id, changes };
 }
 
 // ---------- Excel export ----------

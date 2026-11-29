@@ -746,6 +746,12 @@ model TeacherPeriod {
   server_id        String?
   checksum         String?
   sub_class_id     Int
+  /// Timetable history (dates, inclusive). null valid_from = since the start of the year;
+  /// null valid_to = still in the timetable. A change closes the row instead of deleting it.
+  valid_from       DateTime?        @db.Date
+  valid_to         DateTime?        @db.Date
+  /// Who closed the row (changed or cleared the slot).
+  ended_by_id      Int?
   student_absences StudentAbsence[]
   teacher_absences TeacherAbsence[]
   academic_year    AcademicYear     @relation(fields: [academic_year_id], references: [id])
@@ -762,7 +768,10 @@ model TeacherPeriod {
   // Teacher clashes are now allowed with a warning, so the old
   // (teacher_id, period_id, academic_year_id) uniqueness is dropped.
   // Prevents assigning the same teacher to the same subject in the same period/subclass twice.
-  @@unique([teacher_id, subject_id, period_id, sub_class_id, academic_year_id], name: "teacher_subject_subclass_period_unique")
+  // Unique only among the rows still in the timetable (valid_to IS NULL): a partial index
+  // made by the 20261129100000_timetable_history migration, which Prisma cannot express here.
+
+  @@index([academic_year_id, valid_to])
 }
 
 // Simplified timetable model is now removed.
