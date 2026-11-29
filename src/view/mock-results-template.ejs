@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title><%= documentTitle %></title>
+<style>
+  @page { size: A4; margin: 12mm 12mm 12mm 12mm; }
+  * { box-sizing: border-box; }
+  body { font-family: Arial, Helvetica, sans-serif; font-size: 11px; color: #111; margin: 0; }
+  .page { page-break-after: always; }
+  .page:last-child { page-break-after: auto; }
+  .head { display: grid; grid-template-columns: 1fr 70px 1fr; align-items: center; text-align: center; border-bottom: 2px solid #111; padding-bottom: 6px; }
+  .head .gov { font-size: 9px; line-height: 1.3; }
+  .head .gov b { font-size: 10px; }
+  .head img { width: 56px; height: 56px; object-fit: contain; justify-self: center; }
+  .school { text-align: center; margin-top: 6px; }
+  .school h1 { font-size: 18px; margin: 0; letter-spacing: .5px; }
+  .school .tag { font-style: italic; font-size: 10px; }
+  .school .addr { font-size: 9px; color: #444; }
+  .title { text-align: center; margin: 8px 0 2px; font-size: 15px; font-weight: bold; letter-spacing: 1px; }
+  .subtitle { text-align: center; font-size: 11px; font-weight: bold; margin-bottom: 8px; }
+  .student { display: grid; grid-template-columns: 1fr 1fr 80px; gap: 6px; align-items: start; margin-bottom: 8px; }
+  .student .name { font-size: 15px; font-weight: bold; grid-column: 1 / 3; }
+  .kv { display: grid; grid-template-columns: 110px 1fr; row-gap: 2px; }
+  .kv span:nth-child(odd) { color: #444; }
+  .kv span:nth-child(even) { font-weight: bold; }
+  .photo { width: 78px; height: 92px; border: 1px solid #999; object-fit: cover; grid-row: 1 / 4; grid-column: 3; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { border: 1px solid #555; padding: 4px 6px; }
+  th { background: #e5e7eb; font-size: 10px; text-transform: uppercase; }
+  td.c, th.c { text-align: center; }
+  .grade { font-size: 13px; font-weight: bold; text-align: center; width: 90px; }
+  .fail { color: #b91c1c; }
+  .box { margin-top: 10px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .box > div { border: 1px solid #555; padding: 8px; min-height: 60px; }
+  .rank { font-size: 20px; font-weight: bold; }
+  .sign { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin-top: 10px; }
+  .sign div { border: 1px solid #555; height: 70px; padding: 6px; font-weight: bold; font-size: 10px; }
+  .legend { margin-top: 8px; font-size: 9px; color: #444; }
+  .summary td { text-align: center; }
+  .summary td:first-child { text-align: left; font-weight: bold; }
+</style>
+</head>
+<body>
+<% const header = (title) => { %>
+  <div class="head">
+    <div class="gov"><b>REPUBLIC OF CAMEROON</b><br>Peace - Work - Fatherland<br>MINISTRY OF SECONDARY EDUCATION</div>
+    <% if (school.logo) { %><img src="<%= school.logo %>" alt=""><% } else { %><div></div><% } %>
+    <div class="gov"><b>REPUBLIQUE DU CAMEROUN</b><br>Paix - Travail - Patrie<br>MINISTERE DES ENSEIGNEMENTS SECONDAIRES</div>
+  </div>
+  <div class="school">
+    <h1><%= school.name %></h1>
+    <div class="tag"><%= school.tagline %></div>
+    <div class="addr"><%= school.address %> · Tel: <%= school.phone %></div>
+  </div>
+  <div class="title"><%= title %></div>
+  <div class="subtitle"><%= r.levelLabel %> · <%= r.academicYear %></div>
+<% } %>
+
+<% for (const s of slips) { %>
+<div class="page">
+  <% header(r.mockName.toUpperCase() + ' - RESULT SLIP') %>
+  <div class="student">
+    <div class="name"><%= s.name %></div>
+    <div class="kv">
+      <span>Registration No.</span><span><%= s.matricule || '' %></span>
+      <span>Gender</span><span><%= s.gender || '' %></span>
+      <span>Date of birth</span><span><%= s.dateOfBirth %></span>
+    </div>
+    <div class="kv">
+      <span>Class</span><span><%= r.className %></span>
+      <span>Class master</span><span><%= r.classMaster || '' %></span>
+      <span>Students</span><span><%= r.enrolled %></span>
+    </div>
+    <img class="photo" src="<%= s.photo %>" alt="">
+  </div>
+
+  <table>
+    <thead><tr><th>Subject</th><th class="c">Grade</th></tr></thead>
+    <tbody>
+      <% for (const sub of s.subjects) { %>
+        <tr>
+          <td><%= sub.subject %></td>
+          <td class="grade <%= sub.grade && !sub.pass ? 'fail' : '' %>"><%= sub.grade || 'ABS' %></td>
+        </tr>
+      <% } %>
+    </tbody>
+  </table>
+
+  <div class="box">
+    <div>
+      <div style="color:#444">Rank in class</div>
+      <div class="rank"><%= s.rankLabel %> <span style="font-size:12px;font-weight:normal">out of <%= r.ranked %></span></div>
+    </div>
+    <div>
+      <div style="color:#444">Class master's remarks</div>
+    </div>
+  </div>
+  <div class="sign"><div>Parent's signature</div><div>Class master</div><div>The Principal</div></div>
+  <div class="legend">Grades (<%= r.levelLabel %>): <%= r.gradeLegend %>. ABS = no mark. Generated <%= generatedAt %>.</div>
+</div>
+<% } %>
+
+<% if (summary) { %>
+<div class="page">
+  <% header(r.mockName.toUpperCase() + ' - CLASS SUMMARY') %>
+  <div style="font-weight:bold;margin-bottom:6px"><%= r.className %> · <%= r.enrolled %> students · <%= r.ranked %> ranked</div>
+  <table class="summary">
+    <thead>
+      <tr><th style="text-align:left">Subject</th><% for (const g of r.grades) { %><th class="c"><%= g.grade %></th><% } %><th class="c">Sat</th><th class="c">Passed</th><th class="c">Pass rate</th></tr>
+    </thead>
+    <tbody>
+      <% for (const d of r.distribution) { %>
+        <tr><td><%= d.subject %></td><% for (const g of r.grades) { %><td><%= d.counts[g.grade] || '' %></td><% } %><td><%= d.written %></td><td><%= d.passed %></td><td><%= d.pass_rate == null ? '—' : d.pass_rate + '%' %></td></tr>
+      <% } %>
+    </tbody>
+  </table>
+  <div style="margin-top:12px;font-weight:bold">Order of merit</div>
+  <table class="summary" style="margin-top:4px">
+    <thead><tr><th class="c">Rank</th><th style="text-align:left">Student</th><% for (const sub of r.subjects) { %><th class="c" style="font-size:8px"><%= sub %></th><% } %></tr></thead>
+    <tbody>
+      <% for (const s of r.students) { %>
+        <tr><td><%= s.rankLabel %></td><td style="text-align:left"><%= s.name %></td><% for (const sub of s.subjects) { %><td class="<%= sub.grade && !sub.pass ? 'fail' : '' %>"><%= sub.grade || '' %></td><% } %></tr>
+      <% } %>
+    </tbody>
+  </table>
+  <div class="legend">Grades (<%= r.levelLabel %>): <%= r.gradeLegend %>. Generated <%= generatedAt %>.</div>
+</div>
+<% } %>
+</body>
+</html>

@@ -149,6 +149,11 @@ export const SYNC_TABLES: string[] = [
     'SequenceAssessmentScheme',
     // -> ExamSequence, Enrollment, SubClassSubject, User
     'MarkComponent',
+    // ---- Mock exams (Form 5 / Upper Sixth) ----
+    // -> AcademicYear, User
+    'MockExam',
+    // -> MockExam, Enrollment, SubClassSubject, User
+    'MockMark',
 
     // ---- Payroll / HR ----
     // -> AcademicYear, User

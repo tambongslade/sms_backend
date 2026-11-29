@@ -1,0 +1,150 @@
+// Mock exams (Form 5 / Upper Sixth): GCE trial exams, separate from the sequences.
+//   GET    /mock-exams?academicYearId=           list (everyone signed in: teachers pick one)
+//   POST   /mock-exams                           create            (admins)
+//   PUT    /mock-exams/:id                       edit / open-close (admins)
+//   DELETE /mock-exams/:id                       remove            (admins)
+//   GET    /mock-exams/:id/sheet?subClassId=&subjectId=   mark sheet (teachers of that subject, admins)
+//   POST   /mock-exams/:id/marks                 save marks
+//   GET    /mock-exams/:id/results?subClassId=   grades + ranks (admins)
+//   GET    /mock-exams/:id/results/pdf?subClassId=[&studentId=]  result slips (+ class summary)
+
+import { Router, Request, Response } from 'express';
+import { authenticate, authorize } from '../middleware/auth.middleware';
+import * as mock from '../services/mockExamService';
+import { hasTeacherAccess } from '../services/teacherService';
+import prisma from '../../../config/db';
+
+const router = Router();
+router.use(authenticate);
+
+const ADMINS = ['SUPER_MANAGER', 'MANAGER', 'PRINCIPAL', 'VICE_PRINCIPAL', 'DEAN_OF_STUDIES'];
+const MARK_ADMINS = ['SUPER_MANAGER', 'PRINCIPAL', 'VICE_PRINCIPAL'];
+
+const q = (req: Request): any => (req as any).finalQuery ?? req.query;
+const num = (v: any) => {
+    const n = parseInt(String(v ?? ''), 10);
+    return Number.isFinite(n) ? n : NaN;
+};
+const rolesOf = (req: Request): string[] => ((req as any).user?.role as string[]) || [];
+const fail = (res: Response, e: any) => {
+    if (e instanceof mock.MockError) return res.status(e.status).json({ success: false, error: e.message, details: e.details });
+    console.error('Mock exam error:', e);
+    return res.status(500).json({ success: false, error: e?.message || 'Internal server error' });
+};
+
+router.get('/', async (req, res) => {
+    try {
+        let yearId = num(q(req).academic_year_id);
+        if (!Number.isFinite(yearId)) {
+            const y = await prisma.academicYear.findFirst({ where: { is_current: true }, select: { id: true } });
+            yearId = y?.id ?? NaN;
+        }
+        if (!Number.isFinite(yearId)) return res.json({ success: true, data: [] });
+        res.json({ success: true, data: await mock.listMocks(yearId), default_class_ids: await mock.defaultClassIds(), default_grade_scale: mock.DEFAULT_SCALE });
+    } catch (e) { return fail(res, e); }
+});
+
+router.post('/', authorize(ADMINS), async (req, res) => {
+    try { res.status(201).json({ success: true, data: await mock.saveMock(null, req.body ?? {}, (req as any).user.id) }); }
+    catch (e) { return fail(res, e); }
+});
+
+router.put('/:id', authorize(ADMINS), async (req, res) => {
+    try { res.json({ success: true, data: await mock.saveMock(num(req.params.id), req.body ?? {}, (req as any).user.id) }); }
+    catch (e) { return fail(res, e); }
+});
+
+router.delete('/:id', authorize(ADMINS), async (req, res) => {
+    try { await mock.removeMock(num(req.params.id)); res.json({ success: true }); }
+    catch (e) { return fail(res, e); }
+});
+
+/**
+ * The classes (sub-classes) of this mock and their subjects that the user may enter marks
+ * for: every one for admins, only the subjects a teacher teaches there (timetable) otherwise.
+ * GET /mock-exams/:id/classes
+ */
+router.get('/:id/classes', authorize([...ADMINS, 'TEACHER']), async (req, res) => {
+    try {
+        const m = await prisma.mockExam.findFirst({ where: { id: num(req.params.id), removed: false } });
+        if (!m) return res.status(404).json({ success: false, error: 'Mock exam not found.' });
+        const admin = rolesOf(req).some((r) => ADMINS.includes(r));
+        const subClasses = await prisma.subClass.findMany({
+            where: { class_id: { in: m.class_ids } },
+            select: { id: true, name: true, class: { select: { name: true } }, sub_class_subjects: { select: { subject: { select: { id: true, name: true } } } } },
+            orderBy: { name: 'asc' },
+        });
+        let teaches: Set<string> | null = null;
+        if (!admin) {
+            const tp = await prisma.teacherPeriod.findMany({
+                where: { teacher_id: (req as any).user.id, academic_year_id: m.academic_year_id, sub_class_id: { in: subClasses.map((s) => s.id) } },
+                select: { sub_class_id: true, subject_id: true },
+            });
+            teaches = new Set(tp.map((t) => `${t.sub_class_id}|${t.subject_id}`));
+        }
+        const data = subClasses
+            .map((s) => ({
+                id: s.id,
+                name: s.name,
+                className: s.class.name,
+                subjects: s.sub_class_subjects
+                    .map((x) => x.subject)
+                    .filter((sub) => !teaches || teaches.has(`${s.id}|${sub.id}`))
+                    .sort((a, b) => a.name.localeCompare(b.name)),
+            }))
+            .filter((s) => s.subjects.length > 0);
+        res.json({ success: true, data });
+    } catch (e) { return fail(res, e); }
+});
+
+/** Teachers: only a subject they teach in that class. */
+async function sheetAccess(req: Request, mockId: number, subClassId: number, subjectId: number) {
+    if (rolesOf(req).some((r) => MARK_ADMINS.includes(r))) return { ok: true, admin: true };
+    const m = await prisma.mockExam.findUnique({ where: { id: mockId }, select: { academic_year_id: true } });
+    if (!m) return { ok: false, admin: false };
+    return { ok: await hasTeacherAccess((req as any).user.id, subjectId, subClassId, m.academic_year_id), admin: false };
+}
+
+router.get('/:id/sheet', authorize([...MARK_ADMINS, 'TEACHER']), async (req, res) => {
+    try {
+        const id = num(req.params.id), subClassId = num(q(req).sub_class_id), subjectId = num(q(req).subject_id);
+        if ([id, subClassId, subjectId].some(isNaN)) return res.status(400).json({ success: false, error: 'mock, subClassId and subjectId are required' });
+        const access = await sheetAccess(req, id, subClassId, subjectId);
+        if (!access.ok) return res.status(403).json({ success: false, error: 'Access denied: you do not teach this subject in this class.' });
+        res.json({ success: true, data: await mock.getSheet(id, subClassId, subjectId, access.admin) });
+    } catch (e) { return fail(res, e); }
+});
+
+router.post('/:id/marks', authorize([...MARK_ADMINS, 'TEACHER']), async (req, res) => {
+    try {
+        const id = num(req.params.id), subClassId = num(req.body?.sub_class_id), subjectId = num(req.body?.subject_id);
+        if ([id, subClassId, subjectId].some(isNaN)) return res.status(400).json({ success: false, error: 'mock, subClassId and subjectId are required' });
+        const access = await sheetAccess(req, id, subClassId, subjectId);
+        if (!access.ok) return res.status(403).json({ success: false, error: 'Access denied: you do not teach this subject in this class.' });
+        res.json({
+            success: true,
+            data: await mock.saveSheet({ mock_id: id, sub_class_id: subClassId, subject_id: subjectId, teacher_id: (req as any).user.id, is_admin: access.admin, marks: req.body?.marks }),
+        });
+    } catch (e) { return fail(res, e); }
+});
+
+router.get('/:id/results', authorize(ADMINS), async (req, res) => {
+    try {
+        const id = num(req.params.id), subClassId = num(q(req).sub_class_id);
+        if ([id, subClassId].some(isNaN)) return res.status(400).json({ success: false, error: 'mock and subClassId are required' });
+        res.json({ success: true, data: await mock.getResults(id, subClassId) });
+    } catch (e) { return fail(res, e); }
+});
+
+router.get('/:id/results/pdf', authorize(ADMINS), async (req, res) => {
+    try {
+        const id = num(req.params.id), subClassId = num(q(req).sub_class_id), studentId = num(q(req).student_id);
+        if ([id, subClassId].some(isNaN)) return res.status(400).json({ success: false, error: 'mock and subClassId are required' });
+        const { buffer, filename } = await mock.resultsPdf(id, subClassId, Number.isFinite(studentId) ? studentId : undefined);
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+        res.send(buffer);
+    } catch (e) { return fail(res, e); }
+});
+
+export default router;

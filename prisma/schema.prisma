@@ -46,6 +46,7 @@ model AcademicYear {
   bursar_cash_injections       BursarCashInjection[]
   period_sets                  PeriodSet[]
   gce_registrations            GceRegistration[]
+  mock_exams                MockExam[]
 }
 
 model User {
@@ -75,6 +76,8 @@ model User {
   discipline_issues_reviewed          DisciplineIssue[]           @relation("ReviewedDisciplineIssue")
   marks                               Mark[]                      @relation("RecordedByUser")
   mark_components                     MarkComponent[]             @relation("MarkComponentTeacher")
+  mock_marks                          MockMark[]                  @relation("MockMarkTeacher")
+  mock_exams_created                  MockExam[]                  @relation("MockExamCreatedBy")
   mobile_notifications                MobileNotification[]
   parent_students                     ParentStudent[]
   student_absences                    StudentAbsence[]
@@ -403,6 +406,7 @@ model Enrollment {
   sub_class                    SubClass?                   @relation(fields: [sub_class_id], references: [id])
   marks                        Mark[]
   mark_components              MarkComponent[]
+  mock_marks                   MockMark[]
   payment_transactions         PaymentTransaction[]
   school_fees                  SchoolFees[]
   control_payment_transactions ControlPaymentTransaction[]
@@ -501,6 +505,7 @@ model SubClassSubject {
   userId       Int?
   marks        Mark[]
   mark_components MarkComponent[]
+  mock_marks      MockMark[]
   sub_class    SubClass @relation(fields: [sub_class_id], references: [id])
   subject      Subject  @relation(fields: [subject_id], references: [id])
   User         User?    @relation(fields: [userId], references: [id])
@@ -659,6 +664,57 @@ model MarkComponent {
 
   @@unique([exam_sequence_id, enrollment_id, sub_class_subject_id, component])
   @@index([sub_class_subject_id, exam_sequence_id])
+}
+
+
+/// A mock exam: a trial of the GCE written by the examination classes (Form 5 / Upper Sixth),
+/// separate from the sequences. Marks are out of 20; results are printed as GCE grades
+/// (O Level for Form 5, A Level for Upper Sixth) with the student's rank in class.
+/// Rows are never deleted (the server sync does not carry deletions): removed.
+model MockExam {
+  id                  Int          @id @default(autoincrement())
+  name                String
+  academic_year_id    Int
+  /// OPEN: teachers may submit marks (inside the window below). CLOSED: no more marks.
+  status              String       @default("OPEN")
+  submission_opens_at DateTime?
+  submission_deadline DateTime?
+  /// The classes (Class ids) that sit this mock.
+  class_ids           Int[]
+  /// Grade boundaries out of 20, { O: [{grade, min, points}], A: [...] }; null = the defaults.
+  grade_scale         Json?
+  removed             Boolean      @default(false)
+  created_by_id       Int
+  created_at          DateTime     @default(now())
+  updated_at          DateTime     @updatedAt
+  server_id           String?
+  checksum            String?
+  academic_year       AcademicYear @relation(fields: [academic_year_id], references: [id])
+  created_by          User         @relation("MockExamCreatedBy", fields: [created_by_id], references: [id])
+  marks               MockMark[]
+
+  @@index([academic_year_id])
+}
+
+/// One student's mark (out of 20) in one subject of a mock exam.
+model MockMark {
+  id                   Int             @id @default(autoincrement())
+  mock_exam_id         Int
+  enrollment_id        Int
+  sub_class_subject_id Int
+  score                Float?
+  teacher_id           Int
+  created_at           DateTime        @default(now())
+  updated_at           DateTime        @updatedAt
+  server_id            String?
+  checksum             String?
+  mock_exam            MockExam        @relation(fields: [mock_exam_id], references: [id], onDelete: Cascade)
+  enrollment           Enrollment      @relation(fields: [enrollment_id], references: [id])
+  sub_class_subject    SubClassSubject @relation(fields: [sub_class_subject_id], references: [id])
+  teacher              User            @relation("MockMarkTeacher", fields: [teacher_id], references: [id])
+
+  @@unique([mock_exam_id, enrollment_id, sub_class_subject_id])
+  @@index([sub_class_subject_id, mock_exam_id])
 }
 
 model Term {

@@ -58,6 +58,7 @@ import salaryRoutes from './salaryRoutes';
 import reamStockRoutes from './reamStockRoutes';
 import taskRoutes from './taskRoutes';
 import superManagerOverviewRoutes from './superManagerOverviewRoutes';
+import mockExamRoutes from './mockExamRoutes';
 import cameraRoutes from './cameraRoutes';
 import aiRoutes from './aiRoutes';
 import staffLoanRoutes from './staffLoanRoutes';
@@ -225,6 +226,7 @@ router.use('/leave', leaveRequestRoutes);
 
 // Super Manager read-only overview / metrics endpoints for dashboards & charts
 router.use('/super-manager/overview', superManagerOverviewRoutes);
+router.use('/mock-exams', mockExamRoutes);
 
 // Live CCTV (CAMERA_ROLES in cameraController)
 router.use('/cameras', cameraRoutes);

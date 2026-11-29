@@ -16,7 +16,7 @@ import {
 } from './resultsService';
 import prisma from '../../../config/db';
 
-const SCHOOL = {
+export const SCHOOL = {
     name: "ST STEPHEN'S INTERNATIONAL COLLEGE",
     tagline: 'Excellence for Higher Heights',
     address: 'Yaounde Essono city Damas',
@@ -274,4 +274,9 @@ export async function studentSubClass(studentId: number, academicYearId: number)
     if (!en) throw new ResultsError(404, `Student ${studentId} is not enrolled in academic year ${academicYearId}`);
     if (!en.sub_class_id) throw new ResultsError(409, `Student ${studentId} has not been assigned to a class yet`);
     return en.sub_class_id;
+}
+
+/** The school logo as a data URI (empty when missing), for other printouts. */
+export function schoolLogo(): string {
+    return assets().logo ?? '';
 }
