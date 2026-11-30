@@ -253,7 +253,7 @@ router.get('/subclass/:id',
         const userRoles = req.user?.roles || [];
         const isTeacher = userRoles.includes('TEACHER');
         const hasHigherRole = userRoles.some((role: string) =>
-            ['SUPER_MANAGER', 'MANAGER', 'PRINCIPAL', 'VICE_PRINCIPAL', 'BURSAR', 'SECRETARY'].includes(role)
+            ['SUPER_MANAGER', 'MANAGER', 'PRINCIPAL', 'VICE_PRINCIPAL', 'BURSAR', 'SECRETARY', 'DEAN_OF_STUDIES'].includes(role)
         );
 
         if (isTeacher && !hasHigherRole) {
