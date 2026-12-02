@@ -1,8 +1,19 @@
 // src/api/v1/services/smsService.ts
 //
-// Text messages (SMS) through the Orange SMS API (Cameroon, all operators).
-// Settings come from the server's .env, never from the database or the browser:
-//   ORANGE_SMS_AUTH           the "Authorization" value from the Orange developer portal ("Basic xxxx"),
+// Text messages (SMS) through ObitSMS (obitsms.com, the school's account) or the Orange SMS API.
+// Settings come from the server's .env, never from the database or the browser.
+//
+// ObitSMS (used whenever OBIT_SMS_API_KEY is set, unless SMS_PROVIDER=orange):
+//   OBIT_SMS_API_KEY          the key_api from the Obit "Espace client"
+//   OBIT_SMS_SENDER           sender name shown on the phone (max 11 letters/digits, approved by Obit),
+//                             default "obitsms"
+//   OBIT_SMS_BASE             only for tests, default https://obitsms.com/api/v2
+//   API v2: GET /bulksms?key_api=&sender=&destination=2376XXXXXXXX&message=  (one number per call)
+//           GET /solde?key_api=  -> { success, solde }
+//   Answer codes: 900 sent, 901 balance too low, 902 invalid number, 903 invalid message.
+//
+// Orange (SMS_PROVIDER=orange, or when there is no Obit key):
+//   ORANGE_SMS_AUTH          the "Authorization" value from the Orange developer portal ("Basic xxxx"),
 //                             or ORANGE_SMS_CLIENT_ID + ORANGE_SMS_CLIENT_SECRET
 //   ORANGE_SMS_SENDER_NUMBER  country sender number, default 2370000
 //   ORANGE_SMS_SENDER_NAME    approved sender name (max 11 characters), optional
@@ -29,7 +40,37 @@ const authHeader = (): string | null => {
 const senderNumber = () => (process.env.ORANGE_SMS_SENDER_NUMBER || '2370000').replace(/\D/g, '');
 const senderName = () => (process.env.ORANGE_SMS_SENDER_NAME || '').trim().slice(0, 11);
 
-export const isConfigured = (): boolean => !!authHeader();
+const obitKey = () => (process.env.OBIT_SMS_API_KEY || '').trim();
+const obitBase = () => (process.env.OBIT_SMS_BASE || 'https://obitsms.com/api/v2').replace(/\/+$/, '');
+const obitSender = () => (process.env.OBIT_SMS_SENDER || 'obitsms').replace(/[^A-Za-z0-9 ]/g, '').trim().slice(0, 11) || 'obitsms';
+
+export type SmsProvider = 'OBIT' | 'ORANGE';
+export const PROVIDER_LABEL: Record<SmsProvider, string> = { OBIT: 'ObitSMS', ORANGE: 'Orange' };
+
+/** The provider this server sends with, or null when none is set up. */
+export function activeProvider(): SmsProvider | null {
+    const wanted = (process.env.SMS_PROVIDER || '').trim().toUpperCase();
+    if (wanted === 'ORANGE') return authHeader() ? 'ORANGE' : null;
+    if (wanted === 'OBIT') return obitKey() ? 'OBIT' : null;
+    if (obitKey()) return 'OBIT';
+    return authHeader() ? 'ORANGE' : null;
+}
+
+export const isConfigured = (): boolean => activeProvider() !== null;
+
+/** The account has no SMS left: stop the batch instead of trying every remaining number. */
+export class OutOfCreditError extends Error {}
+
+const OBIT_CODES: Record<number, string> = {
+    901: 'Not enough SMS credit left on the ObitSMS account (recharge it).',
+    902: 'Invalid phone number (refused by ObitSMS).',
+    903: 'Invalid or empty message (refused by ObitSMS).',
+};
+const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
+const readJson = (data: any) => {
+    if (typeof data !== 'string') return data;
+    try { return JSON.parse(data); } catch { return { message: data.slice(0, 200) }; }
+};
 
 /** "6 71 23 45 67", "+237671234567", "00237671234567" -> "237671234567"; null when it is not a Cameroon mobile number. */
 export function normalizePhone(raw: unknown): string | null {
@@ -78,8 +119,42 @@ const describe = (e: any): string => {
     return (status ? `${status}: ` : '') + String(msg).slice(0, 300);
 };
 
-/** Sends one message. Returns Orange's request id. */
+/**
+ * One message through ObitSMS. Returns Obit's message id.
+ * Retried (1 s, 2 s) only when Obit could not be reached at all, never after a timeout:
+ * a timed-out request may already have been sent, and a parent must not get it twice.
+ */
+async function sendObit(phone: string, text: string): Promise<string> {
+    const params = { key_api: obitKey(), sender: obitSender(), destination: phone, message: text };
+    let last: any;
+    for (let attempt = 0; attempt < 3; attempt++) {
+        let r;
+        try {
+            r = await axios.get(`${obitBase()}/bulksms`, { params, timeout: 20_000, responseType: 'text', transformResponse: (x) => x });
+        } catch (e: any) {
+            last = e;
+            const unreachable = !e?.response && !['ECONNABORTED', 'ETIMEDOUT'].includes(e?.code);
+            if ((unreachable || e?.response?.status >= 500) && attempt < 2) { await sleep(1000 * 2 ** attempt); continue; }
+            throw new Error(`ObitSMS: ${describe(e)}`);
+        }
+        const d = readJson(r.data);
+        const code = Number(d?.code);
+        if (d?.success === true && (code === 900 || !Number.isFinite(code))) return d?.id != null ? String(d.id) : '';
+        if (code === 901) throw new OutOfCreditError(OBIT_CODES[901]);
+        throw new Error(OBIT_CODES[code] || `ObitSMS: ${String(d?.message || 'message not accepted').slice(0, 200)}`);
+    }
+    throw new Error(`ObitSMS: ${describe(last)}`);
+}
+
+/** Sends one message with the active provider. Returns the provider's message id. */
 export async function sendOne(phone: string, text: string): Promise<string> {
+    const provider = activeProvider();
+    if (!provider) throw new Error('SMS sending is not set up on this server.');
+    return provider === 'OBIT' ? sendObit(phone, text) : sendOrange(phone, text);
+}
+
+/** Sends one message through Orange. Returns Orange's request id. */
+async function sendOrange(phone: string, text: string): Promise<string> {
     const sender = senderNumber();
     const url = `${BASE}/smsmessaging/v1/outbound/${encodeURIComponent('tel:+' + sender)}/requests`;
     const body: any = {
@@ -106,8 +181,15 @@ export async function sendOne(phone: string, text: string): Promise<string> {
     throw new Error('SMS could not be sent.');
 }
 
-/** Remaining bundle on the Orange account. */
+/** SMS left on the account (ObitSMS credit or Orange bundle). */
 export async function getBalance(): Promise<{ units: number; expiresAt: string | null }> {
+    if (activeProvider() === 'OBIT') {
+        const r = await axios.get(`${obitBase()}/solde`, { params: { key_api: obitKey() }, timeout: 15_000, responseType: 'text', transformResponse: (x) => x });
+        const d = readJson(r.data);
+        const units = Number(d?.solde);
+        if (d?.success !== true || !Number.isFinite(units)) throw new Error(`ObitSMS: ${String(d?.message || 'balance not given').slice(0, 200)}`);
+        return { units, expiresAt: null };
+    }
     const country = process.env.ORANGE_SMS_COUNTRY || 'CMR';
     const r = await axios.get(`${BASE}/sms/admin/v1/contracts`, {
         params: { country },
@@ -153,6 +235,7 @@ export async function queueBatch(opts: { recipients: Recipient[]; message: strin
             data: toSend.map((v) => ({
                 batch_id: batchId, phone: v.phone, recipient_name: v.name?.slice(0, 120) || null,
                 user_id: v.user_id ?? null, student_id: v.student_id ?? null, body: message, segments,
+                provider: activeProvider() ?? 'ORANGE',
                 purpose: opts.purpose?.slice(0, 40) || null, sent_by: opts.sentBy,
             })),
         });
@@ -168,18 +251,20 @@ async function runBatch(batchId: string): Promise<void> {
     try {
         const rows = await prisma.smsMessage.findMany({ where: { batch_id: batchId, status: 'QUEUED' }, orderBy: { id: 'asc' } });
         let balanceLeft: number | null = null;
-        try { balanceLeft = (await getBalance()).units; } catch { /* sending still tried; Orange refuses when empty */ }
+        try { balanceLeft = (await getBalance()).units; } catch { /* sending still tried; the provider refuses when empty */ }
+        const provider = activeProvider();
         for (const row of rows) {
             if (balanceLeft !== null && balanceLeft < row.segments) {
-                await prisma.smsMessage.update({ where: { id: row.id }, data: { status: 'FAILED', error: 'Not enough SMS left in the Orange bundle.' } });
+                await prisma.smsMessage.update({ where: { id: row.id }, data: { status: 'FAILED', error: `Not enough SMS left on the ${provider ? PROVIDER_LABEL[provider] : 'SMS'} account.` } });
                 continue;
             }
             try {
                 const ref = await sendOne(row.phone, row.body);
-                await prisma.smsMessage.update({ where: { id: row.id }, data: { status: 'SENT', provider_ref: ref || null, sent_at: new Date(), error: null } });
+                await prisma.smsMessage.update({ where: { id: row.id }, data: { status: 'SENT', provider: provider ?? row.provider, provider_ref: ref || null, sent_at: new Date(), error: null } });
                 if (balanceLeft !== null) balanceLeft -= row.segments;
             } catch (e: any) {
                 await prisma.smsMessage.update({ where: { id: row.id }, data: { status: 'FAILED', error: String(e?.message || e).slice(0, 300) } });
+                if (e instanceof OutOfCreditError) balanceLeft = 0;   // the rest fail at once, "Retry failed" sends them after a recharge
             }
             await new Promise((res) => setTimeout(res, GAP_MS));
         }

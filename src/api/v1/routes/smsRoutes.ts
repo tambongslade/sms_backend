@@ -11,13 +11,20 @@ router.use(authenticate, authorize(['SUPER_MANAGER', 'MANAGER']));
 
 const userId = (req: Request): number => Number((req as any).user?.id);
 
-// GET /sms/status -> is sending set up, and how many SMS are left in the Orange bundle
+// GET /sms/status -> is sending set up, with which provider (ObitSMS / Orange), and how many SMS are left
 router.get('/status', async (_req: Request, res: Response) => {
-    const configured = sms.isConfigured();
-    const out: any = { success: true, data: { configured, balance: null, balanceError: null, maxBatch: sms.MAX_BATCH, maxChars: sms.MAX_MESSAGE_CHARS } };
+    const provider = sms.activeProvider();
+    const configured = provider !== null;
+    const out: any = {
+        success: true,
+        data: {
+            configured, provider, providerName: provider ? sms.PROVIDER_LABEL[provider] : null,
+            balance: null, balanceError: null, maxBatch: sms.MAX_BATCH, maxChars: sms.MAX_MESSAGE_CHARS,
+        },
+    };
     if (configured) {
         try { out.data.balance = await sms.getBalance(); }
-        catch (e: any) { out.data.balanceError = String(e?.response?.status ? `Orange answered ${e.response.status}` : e?.message || e).slice(0, 200); }
+        catch (e: any) { out.data.balanceError = String(e?.response?.status ? `${out.data.providerName} answered ${e.response.status}` : e?.message || e).slice(0, 200); }
     }
     res.json(out);
 });
