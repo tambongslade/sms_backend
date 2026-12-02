@@ -7,11 +7,16 @@
 //   POST   /mock-exams/:id/marks                 save marks
 //   GET    /mock-exams/:id/results?subClassId=   grades + ranks (admins)
 //   GET    /mock-exams/:id/results/pdf?subClassId=[&studentId=]  result slips (+ class summary)
+//   GET    /mock-exams/class-lists                     exam classes + their sub-classes (admins)
+//   GET    /mock-exams/class-lists/students?classId=[&subClassIds=]   combined list, A-Z (admins)
+//   GET    /mock-exams/class-lists/pdf?classId=[&subClassIds=&columns=&orientation=&title=]
 
 import { Router, Request, Response } from 'express';
 import { authenticate, authorize } from '../middleware/auth.middleware';
 import * as mock from '../services/mockExamService';
 import { hasTeacherAccess } from '../services/teacherService';
+import { generateClassListPdf } from '../services/classListFormService';
+import { getAcademicYearId } from '../../../utils/academicYear';
 import prisma from '../../../config/db';
 
 const router = Router();
@@ -41,6 +46,93 @@ router.get('/', async (req, res) => {
         }
         if (!Number.isFinite(yearId)) return res.json({ success: true, data: [] });
         res.json({ success: true, data: await mock.listMocks(yearId), default_class_ids: await mock.defaultClassIds(), default_grade_scale: mock.DEFAULT_SCALE });
+    } catch (e) { return fail(res, e); }
+});
+
+// ---------------------------------------------------------------- combined class lists
+// Only the examination classes (Form 5, Upper Sixth): every student of the chosen
+// sub-classes of ONE class merged into one alphabetical list.
+
+const byName = (a: string, b: string) => a.trim().localeCompare(b.trim(), 'en', { sensitivity: 'base' });
+
+async function examClassesWithSubClasses(yearId: number) {
+    const classes = await prisma.class.findMany({
+        select: { id: true, name: true, sub_classes: { select: { id: true, name: true }, orderBy: { name: 'asc' } } },
+        orderBy: { name: 'asc' },
+    });
+    const exam = classes.filter((c) => mock.isExamClass(c.name));
+    const counts = await prisma.enrollment.groupBy({
+        by: ['sub_class_id'],
+        where: { academic_year_id: yearId, sub_class_id: { in: exam.flatMap((c) => c.sub_classes.map((s) => s.id)) }, student: { status: { not: 'WITHDRAWN' } } },
+        _count: { _all: true },
+    });
+    const countOf = new Map(counts.map((c) => [c.sub_class_id, c._count._all]));
+    return exam.map((c) => ({
+        id: c.id,
+        name: c.name,
+        level: mock.levelOf(c.name),
+        subClasses: c.sub_classes.map((s) => ({ id: s.id, name: s.name, students: countOf.get(s.id) ?? 0 })),
+    }));
+}
+
+/** The class and the chosen sub-classes (all of them when none is given), checked. */
+async function classListTarget(req: Request) {
+    const yearId = await getAcademicYearId(Number.isFinite(num(q(req).academic_year_id)) ? num(q(req).academic_year_id) : undefined);
+    if (!yearId) throw new mock.MockError(400, 'No academic year found.');
+    const classId = num(q(req).class_id);
+    if (!Number.isFinite(classId)) throw new mock.MockError(400, 'classId is required.');
+    const cls = (await examClassesWithSubClasses(yearId)).find((c) => c.id === classId);
+    if (!cls) throw new mock.MockError(400, 'Combined class lists are only for the examination classes (Form 5, Upper Sixth).');
+    const wanted = String(q(req).sub_class_ids ?? '').split(',').map((x) => parseInt(x.trim(), 10)).filter(Number.isFinite);
+    const subClasses = wanted.length ? cls.subClasses.filter((s) => wanted.includes(s.id)) : cls.subClasses;
+    if (wanted.length && subClasses.length !== new Set(wanted).size) throw new mock.MockError(400, `Choose sub-classes of ${cls.name} only.`);
+    if (!subClasses.length) throw new mock.MockError(400, `${cls.name} has no sub-classes.`);
+    return { yearId, cls, subClasses };
+}
+
+router.get('/class-lists', authorize(ADMINS), async (req, res) => {
+    try {
+        const yearId = await getAcademicYearId(Number.isFinite(num(q(req).academic_year_id)) ? num(q(req).academic_year_id) : undefined);
+        if (!yearId) return res.json({ success: true, data: [] });
+        res.json({ success: true, data: await examClassesWithSubClasses(yearId) });
+    } catch (e) { return fail(res, e); }
+});
+
+router.get('/class-lists/students', authorize(ADMINS), async (req, res) => {
+    try {
+        const { yearId, cls, subClasses } = await classListTarget(req);
+        const enrollments = await prisma.enrollment.findMany({
+            where: { academic_year_id: yearId, sub_class_id: { in: subClasses.map((s) => s.id) }, student: { status: { not: 'WITHDRAWN' } } },
+            select: { sub_class_id: true, student: { select: { id: true, name: true, matricule: true, gender: true } } },
+        });
+        const nameOf = new Map(subClasses.map((s) => [s.id, s.name]));
+        const students = enrollments
+            .map((e) => ({ ...e.student, subClassId: e.sub_class_id, subClassName: nameOf.get(e.sub_class_id!) ?? '' }))
+            .sort((a, b) => byName(a.name, b.name));
+        res.json({ success: true, data: { classId: cls.id, className: cls.name, subClasses, students } });
+    } catch (e) { return fail(res, e); }
+});
+
+router.get('/class-lists/pdf', authorize(ADMINS), async (req, res) => {
+    try {
+        const { yearId, cls, subClasses } = await classListTarget(req);
+        const columns = String(q(req).columns ?? 'matricule,sex,sub_class').split(',').map((x) => x.trim()).filter(Boolean).slice(0, 20);
+        const orientation = q(req).orientation === 'landscape' ? 'landscape' : 'portrait';
+        const title = String(q(req).title ?? '').trim();
+        const { buffer, filename } = await generateClassListPdf({
+            subClassIds: subClasses.map((s) => s.id),
+            academicYearId: yearId,
+            columns,
+            orientation,
+            documentTitle: title || 'Combined Class List',
+            combine: true,
+            combinedClassName: subClasses.length === cls.subClasses.length
+                ? cls.name.toUpperCase()
+                : `${cls.name.toUpperCase()} (${subClasses.map((s) => s.name).join(', ')})`,
+        });
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+        res.send(buffer);
     } catch (e) { return fail(res, e); }
 });
 

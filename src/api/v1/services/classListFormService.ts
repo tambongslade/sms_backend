@@ -26,6 +26,7 @@ export const CLASS_LIST_FIELDS = {
     student_type: 'New / Old',
     parent_name: 'Parent / guardian',
     parent_phone: 'Parent phone',
+    sub_class: 'Class',
 } as const;
 export type ClassListField = keyof typeof CLASS_LIST_FIELDS;
 const isField = (v: string): v is ClassListField => Object.prototype.hasOwnProperty.call(CLASS_LIST_FIELDS, v);
@@ -42,6 +43,10 @@ function assets() {
     }
     return { html: cache.html, logo: cache.logo };
 }
+
+// Alphabetical, ignoring case and accents ("Élise" sorts with "Elise").
+const byName = (a: string, b: string) =>
+    a.trim().localeCompare(b.trim(), 'en', { sensitivity: 'base' });
 
 const fmtDate = (d: Date | null | undefined) => (d ? new Date(d).toLocaleDateString('en-GB') : '');
 
@@ -64,6 +69,13 @@ export async function generateClassListPdf(params: {
      * ("Matricule" -> "ID") or title a hand-filled column ("Remarks", "Signature").
      */
     columnLabels?: string[];
+    /**
+     * Combined list: every student of all the given subclasses in ONE section, sorted
+     * alphabetically, instead of one section per subclass. `combinedClassName` is printed
+     * as the class (e.g. "FORM 5"); add 'sub_class' to `columns` to show each student's class.
+     */
+    combine?: boolean;
+    combinedClassName?: string;
 }): Promise<{ buffer: Buffer; filename: string }> {
     const yearId = await getAcademicYearId(params.academicYearId);
     if (!yearId) throw new Error('No academic year found');
@@ -71,6 +83,7 @@ export async function generateClassListPdf(params: {
     const subClassIds = [...new Set(params.subClassIds)];
     if (subClassIds.length === 0) throw new Error('At least one subclass is required');
 
+    let sections: { className: string; rows: { name: string; cells: string[] }[] }[];
     const year = await prisma.academicYear.findUnique({ where: { id: yearId }, select: { name: true } });
 
     // Names only = no extra columns at all. Shared across every class in the
@@ -85,7 +98,7 @@ export async function generateClassListPdf(params: {
         kinds = Array(n).fill('empty');
     }
 
-    const cell = (e: { repeater: boolean; student: any }, k: ClassListField | 'empty'): string => {
+    const cell = (e: { repeater: boolean; student: any; subClassName?: string }, k: ClassListField | 'empty'): string => {
         const s = e.student;
         const parent = s.parents[0]?.parent;
         switch (k) {
@@ -98,6 +111,7 @@ export async function generateClassListPdf(params: {
             case 'student_type': return s.is_new_student ? 'New' : 'Old';
             case 'parent_name': return parent?.name ?? '';
             case 'parent_phone': return parent?.phone ?? '';
+            case 'sub_class': return e.subClassName ?? '';
             default: return '';
         }
     };
@@ -105,7 +119,7 @@ export async function generateClassListPdf(params: {
     // One subclass per section, each rendered as its own page in the final PDF
     // (see the `.section + .section` page-break rule in the template), in the
     // order the caller asked for.
-    const sections = await Promise.all(subClassIds.map(async (subClassId) => {
+    const perClass = await Promise.all(subClassIds.map(async (subClassId) => {
         const [subClass, enrollments] = await Promise.all([
             prisma.subClass.findUnique({ where: { id: subClassId }, include: { class: true } }),
             prisma.enrollment.findMany({
@@ -129,11 +143,20 @@ export async function generateClassListPdf(params: {
             ? subClass.name : `${subClass.class.name} ${subClass.name}`;
 
         const rows = enrollments
-            .map(e => ({ name: e.student.name, cells: kinds.map(k => cell(e, k)) }))
-            .sort((a, b) => a.name.localeCompare(b.name));
+            .map(e => ({ name: e.student.name, cells: kinds.map(k => cell({ ...e, subClassName: subClass.name }, k)) }))
+            .sort((a, b) => byName(a.name, b.name));
 
         return { className, rows };
     }));
+
+    if (params.combine && perClass.length > 0) {
+        const rows = perClass.flatMap(s => s.rows).sort((a, b) => byName(a.name, b.name));
+        const name = (params.combinedClassName || '').trim().slice(0, 80)
+            || perClass.map(s => s.className).join(', ');
+        sections = [{ className: name, rows }];
+    } else {
+        sections = perClass;
+    }
 
     const headers = kinds.map((k, i) => {
         const custom = params.columnLabels?.[i]?.trim();
@@ -159,7 +182,9 @@ export async function generateClassListPdf(params: {
         await page.setContent(html, { waitUntil: 'networkidle0' });
         const pdf = await page.pdf({ format: 'A4', landscape: orientation === 'landscape', printBackground: true, preferCSSPageSize: true });
         const buffer = Buffer.isBuffer(pdf) ? pdf : Buffer.from(pdf);
-        const filename = sections.length === 1
+        const filename = params.combine
+            ? `combined-class-list_${sections[0].className}`.replace(/[^\w-]+/g, '_').slice(0, 100) + '.pdf'
+            : sections.length === 1
             ? `class-list_${sections[0].className}`.replace(/[^\w-]+/g, '_') + '.pdf'
             : `class-list_combined_${sections.length}-classes`.replace(/[^\w-]+/g, '_') + '.pdf';
         return { buffer, filename };
